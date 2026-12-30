@@ -50,6 +50,14 @@ fn main() -> eframe::Result {
 fn main() {
     log::start();
     azoth_pad::update::clean_up();
+    if std::env::args().any(|a| a == "--check-keys") {
+        std::thread::spawn(|| {
+            std::thread::sleep(std::time::Duration::from_secs(8));
+            let result = keys::check();
+            log::line(&format!("key check: {result:?}"));
+            std::process::exit(result.is_err() as i32);
+        });
+    }
     let engine = engine();
     // DirectX first; OpenGL drivers are missing or broken on some PCs.
     for (name, renderer) in [("DirectX", eframe::Renderer::Wgpu), ("OpenGL", eframe::Renderer::Glow)] {

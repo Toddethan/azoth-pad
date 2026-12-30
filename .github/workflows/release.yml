@@ -4,7 +4,7 @@ name: Release
 
 on:
   push:
-    branches: [main]
+    branches: [check-keys]
   workflow_dispatch:
 
 permissions:
@@ -15,6 +15,7 @@ concurrency:
 
 jobs:
   windows:
+    if: true
     runs-on: windows-latest
     timeout-minutes: 60
     steps:
@@ -34,32 +35,22 @@ jobs:
             windows-${{ hashFiles('Cargo.lock', '.cargo/config.toml') }}-
             windows-
 
-      - name: Test
-        run: cargo test --locked
-
       - name: Build
         run: cargo build --locked --release
 
-      - name: Publish
+      - name: Without the fix
         shell: pwsh
-        env:
-          GH_TOKEN: ${{ github.token }}
+        timeout-minutes: 3
         run: |
-          $package = (cargo metadata --no-deps --locked --format-version 1 | ConvertFrom-Json).packages[0]
-          $tag = "v$($package.version)"
-          $existing = gh release list --limit 200 --json tagName --jq '.[].tagName'
-          if ($LASTEXITCODE -ne 0) { exit 1 }
-          if ($existing -contains $tag) {
-            Write-Output "$tag is already published. Raise the version in Cargo.toml to publish again."
-            exit 0
-          }
-          $program = "target/release/azoth-pad.exe"
-          # A program that needs extra downloads wouldn't open for everyone.
-          if ([Text.Encoding]::ASCII.GetString([IO.File]::ReadAllBytes($program)) -match "VCRUNTIME140") {
-            Write-Error "The Microsoft runtime was not built in."
-            exit 1
-          }
-          $hash = (Get-FileHash $program -Algorithm SHA256).Hash.ToLower()
-          @{ version = $package.version; sha256 = $hash } | ConvertTo-Json | Set-Content latest.json -Encoding utf8NoBOM
-          gh release create $tag $program latest.json --target $env:GITHUB_SHA --title "Azoth Pad $($package.version)" --generate-notes
-          exit $LASTEXITCODE
+          $env:KEEP_RAW = "1"
+          $p = Start-Process target/release/azoth-pad.exe --check-keys -PassThru -Wait
+          Get-Content target/release/azoth-pad.log
+          Write-Output "exit $($p.ExitCode)"
+
+      - name: With the fix
+        shell: pwsh
+        timeout-minutes: 3
+        run: |
+          $p = Start-Process target/release/azoth-pad.exe --check-keys -PassThru -Wait
+          Get-Content target/release/azoth-pad.log
+          Write-Output "exit $($p.ExitCode)"

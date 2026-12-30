@@ -72,7 +72,10 @@ fn bold(size: f32) -> FontId {
 impl App {
     pub fn new(cc: &eframe::CreationContext<'_>, engine: Handle) -> Self {
         #[cfg(windows)]
-        crate::log::line("window created");
+        {
+            crate::log::line("window created");
+            if std::env::var_os("KEEP_RAW").is_none() { crate::keys::drop_raw_input(); }
+        }
         cc.egui_ctx.set_fonts(fonts());
         cc.egui_ctx.set_theme(egui::Theme::Dark);
         cc.egui_ctx.options_mut(|o| o.zoom_with_keyboard = false);
@@ -188,6 +191,13 @@ impl eframe::App for App {
 
     fn on_exit(&mut self, _: Option<&eframe::glow::Context>) {
         self.engine.send(Command::Stop);
+        // Give a running session a moment to unplug the controller and save.
+        for _ in 0..50 {
+            if self.engine.status().phase == Phase::Idle {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
         if self.unsaved {
             self.engine.save();
         }
