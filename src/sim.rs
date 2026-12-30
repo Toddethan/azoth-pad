@@ -79,7 +79,7 @@ impl Link for SimLink {
         if state.unplugged {
             return Err(RecvTimeoutError::Disconnected);
         }
-        let depth = state.depth.map(|d| if d > 0.0 { (20.0 + d * 330.0) as u16 } else { 0 });
+        let depth = state.depth.map(|d| if d > 0.0 { (36.0 + d * 314.0) as u16 } else { 0 });
         drop(state);
         let mut s = self.1.lock().unwrap();
         if s.on && s.next.is_none_or(|t| Instant::now() >= t) {

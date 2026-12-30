@@ -8,8 +8,8 @@ pub struct Frame {
     pub data: Vec<u8>,
 }
 
-/// Depth, in 0.01 mm, that a resting finger can already cause.
-const TOP: f32 = 20.0;
+/// Depth, in 0.01 mm, that a resting or just released key can report.
+const TOP: f32 = 36.0;
 /// Full travel.
 const BOTTOM: f32 = 350.0;
 

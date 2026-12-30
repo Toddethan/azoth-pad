@@ -40,6 +40,16 @@ jobs:
       - name: Build
         run: cargo build --locked --release
 
+      # Opens the real window and presses keys, because Windows treats a
+      # program's own window differently.
+      - name: Check keys
+        shell: pwsh
+        timeout-minutes: 3
+        run: |
+          $p = Start-Process target/release/azoth-pad.exe --check-keys -PassThru -Wait
+          Get-Content target/release/azoth-pad.log
+          exit $p.ExitCode
+
       - name: Publish
         shell: pwsh
         env:
