@@ -3,10 +3,10 @@
 //! Everything is laid out for a fixed base size and zoomed to fit the window.
 //! Wide windows get two columns, tall ones a single column.
 
+use azoth_pad::binding::{Action, Binding, ACTIONS};
 use azoth_pad::config::{parse_command, Config};
-use azoth_pad::decode::KEYS;
 use azoth_pad::engine::{Command, Handle, Note, Phase, Status};
-use azoth_pad::stick::{Side, StickConfig};
+use azoth_pad::stick::{Output, Response};
 use azoth_pad::update::{self, Progress, Update};
 use eframe::egui::{
     self, epaint::Mesh, pos2, vec2, Align, Align2, Color32, CornerRadius, FontData, FontDefinitions,
@@ -24,15 +24,18 @@ const TEXT: Color32 = Color32::from_rgb(238, 240, 234);
 const DIM: Color32 = Color32::from_rgb(154, 160, 170);
 const ACCENT: Color32 = Color32::from_rgb(198, 255, 61);
 const WARN: Color32 = Color32::from_rgb(255, 125, 105);
-/// W, A, S, D: the same colour on the key and in the graph.
-const HUES: [Color32; 4] =
-    [ACCENT, Color32::from_rgb(70, 208, 255), Color32::from_rgb(255, 171, 64), Color32::from_rgb(255, 94, 156)];
+/// One colour per action, the same on the key and in the graph.
+const HUES: [Color32; ACTIONS] = [
+    ACCENT, Color32::from_rgb(70, 208, 255), Color32::from_rgb(255, 171, 64), Color32::from_rgb(255, 94, 156),
+    Color32::from_rgb(255, 226, 92), Color32::from_rgb(72, 232, 190), Color32::from_rgb(255, 122, 92), Color32::from_rgb(196, 140, 255),
+    Color32::from_rgb(120, 160, 255), Color32::from_rgb(240, 240, 245),
+];
 
 /// Seconds of history in the graph, and of trail behind the stick.
 const GRAPH: f64 = 5.0;
 const TRAIL: f64 = 0.45;
 
-const WIDE: egui::Vec2 = vec2(960.0, 700.0);
+const WIDE: egui::Vec2 = vec2(980.0, 770.0);
 const TALL: egui::Vec2 = vec2(460.0, 760.0);
 
 pub struct App {
@@ -44,8 +47,8 @@ pub struct App {
     on_top: bool,
     drawn: bool,
     update: Option<Update>,
-    /// Time, key depths, stick position.
-    history: VecDeque<(f64, [f32; 4], (f32, f32))>,
+    /// Time, key depths, and what went to the controller.
+    history: VecDeque<(f64, [f32; ACTIONS], Output)>,
 }
 
 fn fonts() -> FontDefinitions {
@@ -101,7 +104,7 @@ impl App {
         });
         let cfg = engine.config();
         Self {
-            digital: !cfg.ready(),
+            digital: false,
             init_text: cfg.init.join("\n"),
             poll_text: cfg.poll.join("\n"),
             engine,
@@ -142,16 +145,16 @@ impl eframe::App for App {
         self.finish_update(ui.ctx());
 
         let now = ui.input(|i| i.time);
-        self.history.push_back((now, status.depth, status.stick));
+        self.history.push_back((now, status.depth, status.pad.output));
         while self.history.front().is_some_and(|h| now - h.0 > GRAPH) {
             self.history.pop_front();
         }
         // Keep drawing until the graph has scrolled empty.
-        let moving = busy || self.history.iter().any(|h| h.1 != [0.0; 4]);
+        let moving = busy || self.history.iter().any(|h| h.1 != [0.0; ACTIONS] || h.2 != Output::default());
         ui.ctx().request_repaint_after(Duration::from_millis(if moving { 16 } else { 250 }));
 
-        // Keep the instructions visible during key setup.
-        let on_top = busy && status.phase != Phase::Running;
+        // Keep the instructions visible while recording.
+        let on_top = matches!(status.phase, Phase::Capturing { .. });
         if on_top != self.on_top {
             self.on_top = on_top;
             let level = if on_top { egui::WindowLevel::AlwaysOnTop } else { egui::WindowLevel::Normal };
@@ -176,7 +179,7 @@ impl eframe::App for App {
                 });
             } else {
                 egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
-                    self.play_card(ui, &status, &cfg, 440.0);
+                    self.play_card(ui, &status, &cfg, 510.0);
                     self.side(ui, &status, &cfg);
                 });
             }
@@ -297,114 +300,173 @@ impl App {
         }
     }
 
-    /// Keys, stick, graph and the start button.
+    /// Sticks, triggers, graph and the start button.
     fn play_card(&mut self, ui: &mut Ui, s: &Status, cfg: &Config, height: f32) {
         let running = s.phase == Phase::Running;
         card(ui, |ui| {
-            let live = running && !s.paused;
             let extra = if s.silent { 44.0 } else { 0.0 };
             // Whatever the controls below don't need goes to the picture.
-            let picture = (height - 26.0 - 146.0 - extra).max(200.0);
-            self.picture(ui, s, live, picture);
+            let picture = (height - 26.0 - 146.0 - extra).max(280.0);
+            if let Some(action) = self.picture(ui, s, cfg, picture) {
+                self.engine.send(Command::Bind(action));
+            }
             ui.add_space(4.0);
+            if let Phase::Binding { action, left } = s.phase {
+                return self.choose_key(ui, cfg, action, left);
+            }
             ui.add_enabled_ui(!running, |ui| {
                 switch(ui, &mut self.digital, [(false, "Analog"), (true, "On/off keys")]);
             });
-            let blocked = !running && !self.digital && !cfg.ready();
             if s.silent {
                 ui.label(RichText::new("Your keyboard isn't sending key depth, so keys act as on/off. Close Gear Link, check the USB cable, then press Stop and Start.").size(13.0).color(WARN));
             }
-            hint(ui, match (running, self.digital, blocked) {
-                (true, ..) if s.paused => "Paused. Ctrl+F9 resumes.",
-                (true, ..) => "Ctrl+F9 pauses, even inside a game.",
-                (_, true, _) => "Each key is fully on or off. Good for testing the controller.",
-                (.., true) => "Set up the keys before using analog.",
-                _ => "The stick follows how far you press each key.",
+            hint(ui, match (running, self.digital) {
+                (true, _) if s.paused => "Paused. Ctrl+F9 resumes.",
+                (true, _) => "Ctrl+F9 pauses, even inside a game. Press Stop to change keys.",
+                (_, true) => "Each key is fully on or off. Click a key above to change it.",
+                _ => "Output follows how far you press. Click a key above to change it.",
             });
-            let (fill, ink, text) = match (running, blocked) {
-                (true, _) => (RAISED, TEXT, "STOP"),
-                (_, true) => (RAISED, DIM, "START"),
-                _ => (ACCENT, BACK, "START"),
-            };
-            ui.add_enabled_ui(!blocked, |ui| {
-                let (rect, r) = ui.allocate_exact_size(vec2(ui.available_width(), 44.0), Sense::click());
-                r.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, !blocked, text));
-                if r.hovered() && !blocked {
-                    ui.painter().rect_filled(rect.expand(3.0), 8, fill.gamma_multiply(0.25));
-                }
-                ui.painter().rect_filled(rect, 5, if r.is_pointer_button_down_on() { fill.gamma_multiply(0.8) } else { fill });
-                if r.has_focus() {
-                    ui.painter().rect_stroke(rect.shrink(3.0), 3, Stroke::new(1.5, ink), StrokeKind::Inside);
-                }
-                ui.painter().text(rect.center(), Align2::CENTER_CENTER, text, bold(19.0), ink);
-                if r.clicked() {
-                    self.engine.send(if running { Command::Stop } else { Command::Start { digital: self.digital } });
-                }
-            });
+            let (fill, ink, text) = if running { (RAISED, TEXT, "STOP") } else { (ACCENT, BACK, "START") };
+            let (rect, r) = ui.allocate_exact_size(vec2(ui.available_width(), 44.0), Sense::click());
+            r.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, text));
+            if r.hovered() {
+                ui.painter().rect_filled(rect.expand(3.0), 8, fill.gamma_multiply(0.25));
+            }
+            ui.painter().rect_filled(rect, 5, if r.is_pointer_button_down_on() { fill.gamma_multiply(0.8) } else { fill });
+            if r.has_focus() {
+                ui.painter().rect_stroke(rect.shrink(3.0), 3, Stroke::new(1.5, ink), StrokeKind::Inside);
+            }
+            ui.painter().text(rect.center(), Align2::CENTER_CENTER, text, bold(19.0), ink);
+            if r.clicked() {
+                self.engine.send(if running { Command::Stop } else { Command::Start { digital: self.digital } });
+            }
         });
     }
 
-    fn picture(&self, ui: &mut Ui, s: &Status, live: bool, height: f32) {
-        let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), height), Sense::hover());
-        let graph_h = (height * 0.27).clamp(70.0, 140.0);
-        let top = Rect::from_min_max(rect.min, pos2(rect.right(), rect.bottom() - graph_h - 10.0));
-        let graph = Rect::from_min_max(pos2(rect.left(), rect.bottom() - graph_h), rect.max);
-
-        // Three keys wide, two high, next to a round stick of the same height.
-        let unit = (top.height() / 2.35).min(top.width() / 6.0);
-        let keys = Rect::from_center_size(pos2(top.left() + top.width() * 0.29, top.center().y), vec2(unit * 3.0, unit * 2.1));
-        for (i, r) in key_rects(keys.min, unit).into_iter().enumerate() {
-            draw_key(ui, r, i, s.depth[i], true);
-        }
-        let radius = (top.height() / 2.0 - 14.0).min(top.width() * 0.2);
-        let centre = pos2(top.left() + top.width() * 0.78, top.center().y - 6.0);
-        self.draw_stick(ui, centre, radius, s, live);
-        self.draw_graph(ui, graph);
+    /// Shown in place of the start button while waiting for a key.
+    fn choose_key(&mut self, ui: &mut Ui, cfg: &Config, action: Action, left: f32) {
+        ui.label(RichText::new(format!("Press a key for {}", action.name())).font(bold(20.0)).color(HUES[action as usize]));
+        hint(ui, &format!("Press it all the way down. Esc cancels. {:.0} s", left.ceil()));
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            if ui.button("Cancel").clicked() {
+                self.engine.send(Command::Stop);
+            }
+            let bound = cfg.bindings.iter().any(|b| b.action == action);
+            if bound && ui.button("Remove key").clicked() {
+                self.engine.send(Command::Stop);
+                self.engine.edit(|c| c.bindings.retain(|b| b.action != action));
+                self.engine.save();
+            }
+        });
     }
 
-    fn draw_stick(&self, ui: &Ui, c: Pos2, radius: f32, s: &Status, live: bool) {
+    /// The controller. Returns the key that was clicked, if it may be changed.
+    fn picture(&self, ui: &mut Ui, s: &Status, cfg: &Config, height: f32) -> Option<Action> {
+        let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), height), Sense::hover());
+        let graph_h = (height * 0.2).clamp(62.0, 130.0);
+        let graph = Rect::from_min_max(pos2(rect.left(), rect.bottom() - graph_h), rect.max);
+        let top = Rect::from_min_max(rect.min, pos2(rect.right(), graph.top() - 8.0));
+        self.draw_graph(ui, graph);
+
+        let live = s.phase == Phase::Running;
+        let choosing = if let Phase::Binding { action, .. } = s.phase { Some(action) } else { None };
+        let mut clicked = None;
+        let mut key = |ui: &mut Ui, action: Action, centre: Pos2, size: f32| {
+            let binding = cfg.bindings.iter().find(|b| b.action == action);
+            let socket = Rect::from_center_size(centre, vec2(size, size));
+            let r = ui.interact(socket, ui.scope_id().with(action as usize), Sense::click());
+            let can_change = s.phase == Phase::Idle;
+            let label = format!("{}: {}", action.name(), binding.map_or("no key", |b| &b.name));
+            r.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, can_change, &label));
+            let lit = choosing == Some(action) || (can_change && (r.hovered() || r.has_focus()));
+            draw_key(ui, socket, binding, HUES[action as usize], s.depth[action as usize], lit);
+            if can_change && r.on_hover_text(format!("Click to change {}", action.name())).clicked() {
+                clicked = Some(action);
+            }
+        };
+
+        // Left half and right half: a trigger, and a stick with its four keys.
+        let unit = (top.width() / 2.0 / 4.5).min(top.height() / 5.75);
+        let halves = [
+            (0.25, -1.0, &Action::ALL[0..4], Action::LeftTrigger, "Left stick"),
+            (0.75, 1.0, &Action::ALL[4..8], Action::RightTrigger, "Right stick"),
+        ];
+        for (x, outward, sticks, trigger, name) in halves {
+            let right = outward > 0.0;
+            let middle = top.left() + top.width() * x;
+            let y = top.center().y - unit * 2.8;
+
+            let row = pos2(middle, y + unit * 0.5);
+            key(ui, trigger, row + vec2(outward * unit * 1.67, 0.0), unit * 0.95);
+            let from = row.x + outward * unit * 1.0;
+            let to = row.x - outward * unit * 2.1;
+            let bar = Rect::from_x_y_ranges(from.min(to)..=from.max(to), row.y..=row.y + unit * 0.24);
+            let p = ui.painter();
+            p.rect_filled(bar, 3, BACK);
+            let pull = if right { s.pad.output.triggers.1 } else { s.pad.output.triggers.0 };
+            let end = from - outward * bar.width() * pull;
+            p.rect_filled(Rect::from_x_y_ranges(from.min(end)..=from.max(end), bar.y_range()), 3, HUES[trigger as usize]);
+            let align = if right { Align2::RIGHT_BOTTOM } else { Align2::LEFT_BOTTOM };
+            let text = if right { "Right trigger" } else { "Left trigger" };
+            p.text(pos2(from, bar.top() - 3.0), align, text, FontId::proportional(13.0), DIM);
+
+            let centre = pos2(middle, y + unit * 3.4);
+            let away = unit * 1.67;
+            let places = [vec2(0.0, -away), vec2(-away, 0.0), vec2(0.0, away), vec2(away, 0.0)];
+            for (action, at) in sticks.iter().zip(places) {
+                key(ui, *action, centre + at, unit * 0.95);
+            }
+            self.draw_stick(ui, centre, unit * 1.08, s, live, right);
+            let corner = centre + vec2(outward * unit * 2.1, unit * 2.1);
+            ui.painter().text(corner, align, name, FontId::proportional(13.0), DIM);
+        }
+        clicked
+    }
+
+    fn draw_stick(&self, ui: &Ui, c: Pos2, radius: f32, s: &Status, live: bool, right: bool) {
         let p = ui.painter();
         p.circle_filled(c, radius, BACK);
-        for i in 1..=3 {
-            let strong = i == 3;
-            p.circle_stroke(c, radius * i as f32 / 3.0, Stroke::new(if strong { 1.5 } else { 1.0 }, if strong { LINE } else { RAISED }));
-        }
+        p.circle_stroke(c, radius * 0.5, Stroke::new(1.0, RAISED));
+        p.circle_stroke(c, radius, Stroke::new(1.5, LINE));
         for i in 0..8 {
             let a = i as f32 * std::f32::consts::FRAC_PI_4;
             let dir = vec2(a.cos(), a.sin());
-            p.line_segment([c + dir * radius * 0.9, c + dir * radius], Stroke::new(1.5, DIM));
+            p.line_segment([c + dir * radius * 0.88, c + dir * radius], Stroke::new(1.5, DIM));
         }
-        let at = |(x, y): (f32, f32)| c + vec2(x, -y) * (radius - 9.0);
+        let dot_size = radius * 0.13;
+        let stick = |o: &Output| if right { o.right } else { o.left };
+        let at = |(x, y): (f32, f32)| {
+            let over = x.hypot(y).max(1.0);
+            c + vec2(x, -y) / over * (radius - dot_size)
+        };
         if live {
             let now = self.history.back().map_or(0.0, |h| h.0);
             let trail: Vec<_> = self.history.iter().filter(|h| now - h.0 < TRAIL).collect();
             for w in trail.windows(2) {
                 let age = 1.0 - ((now - w[0].0) / TRAIL) as f32;
-                p.line_segment([at(w[0].2), at(w[1].2)], Stroke::new(1.0 + 5.0 * age, ACCENT.gamma_multiply(0.5 * age)));
+                p.line_segment([at(stick(&w[0].2)), at(stick(&w[1].2))], Stroke::new(1.0 + 4.0 * age, ACCENT.gamma_multiply(0.5 * age)));
             }
         }
-        let dot = at(s.stick);
-        if s.stick != (0.0, 0.0) {
+        let now = stick(&s.pad.output);
+        let dot = at(now);
+        if now != (0.0, 0.0) {
             p.line_segment([c, dot], Stroke::new(1.0, ACCENT.gamma_multiply(0.4)));
+            glow(p, dot, radius * 0.45, ACCENT, 0.55);
         }
-        if live {
-            glow(p, dot, 26.0, ACCENT, 0.55);
-        }
-        p.circle_filled(dot, 8.0, if live { ACCENT } else { DIM });
-        let text = format!("X {:+.2}    Y {:+.2}", s.stick.0, s.stick.1);
-        p.text(c + vec2(0.0, radius + 13.0), Align2::CENTER_CENTER, text, FontId::proportional(13.0), DIM);
+        p.circle_filled(dot, dot_size, if live && !s.paused { ACCENT } else { DIM });
     }
 
     fn draw_graph(&self, ui: &Ui, rect: Rect) {
         let p = ui.painter().with_clip_rect(rect);
         p.rect_filled(rect, 4, BACK);
-        for i in 1..4 {
-            let y = rect.top() + 24.0 + (rect.height() - 29.0) * (i - 1) as f32 / 2.0;
+        let inner = Rect::from_min_max(rect.min + vec2(0.0, 22.0), rect.max - vec2(0.0, 4.0));
+        for i in 0..3 {
+            let y = inner.top() + inner.height() * i as f32 / 2.0;
             p.line_segment([pos2(rect.left(), y), pos2(rect.right(), y)], Stroke::new(1.0, RAISED.gamma_multiply(0.7)));
         }
         let now = self.history.back().map_or(0.0, |h| h.0);
-        let inner = Rect::from_min_max(rect.min + vec2(0.0, 24.0), rect.max - vec2(0.0, 5.0));
-        for k in 0..4 {
+        for k in 0..ACTIONS {
             if self.history.iter().all(|h| h.1[k] == 0.0) {
                 continue;
             }
@@ -414,8 +476,8 @@ impl App {
             let mut mesh = Mesh::default();
             for (i, q) in points.iter().enumerate() {
                 let h = (inner.bottom() - q.y) / inner.height();
-                mesh.colored_vertex(*q, HUES[k].gamma_multiply(0.22 * h));
-                mesh.colored_vertex(pos2(q.x, rect.bottom()), Color32::TRANSPARENT);
+                mesh.colored_vertex(*q, HUES[k].gamma_multiply(0.2 * h));
+                mesh.colored_vertex(pos2(q.x, inner.bottom()), Color32::TRANSPARENT);
                 if i > 0 {
                     let v = i as u32 * 2;
                     mesh.add_triangle(v - 2, v - 1, v);
@@ -425,31 +487,40 @@ impl App {
             p.add(Shape::mesh(mesh));
             p.add(Shape::line(points, Stroke::new(1.8, HUES[k])));
         }
-        p.text(rect.min + vec2(8.0, 5.0), Align2::LEFT_TOP, "Key depth, last 5 seconds", FontId::proportional(12.0), DIM);
+        p.text(rect.min + vec2(8.0, 4.0), Align2::LEFT_TOP, "Key depth, last 5 seconds", FontId::proportional(12.0), DIM);
     }
 
     fn side(&mut self, ui: &mut Ui, s: &Status, cfg: &Config) {
         let running = s.phase == Phase::Running;
         self.settings(ui, s, cfg);
-        card(ui, |ui| {
-            ui.horizontal(|ui| {
-                title(ui, "Key setup");
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    let text = if cfg.ready() { "Set up again" } else { "Set up keys" };
-                    if ui.add_enabled(!running, egui::Button::new(text)).clicked() {
-                        self.digital = false;
-                        self.engine.send(Command::Learn);
-                    }
-                });
-            });
-            hint(ui, if cfg.ready() {
-                "Done. Repeat this if the stick stops matching the keys."
-            } else {
-                "Learns how your keyboard reports key depth. Use the USB cable and close Gear Link first."
-            });
-        });
+        card(ui, |ui| self.combine(ui, s, cfg));
         card(ui, |ui| self.updates(ui));
         card(ui, |ui| self.advanced(ui, running));
+    }
+
+    fn combine(&mut self, ui: &mut Ui, s: &Status, cfg: &Config) {
+        title(ui, "Real controller");
+        let mut on = cfg.combine;
+        if ui.checkbox(&mut on, "Combine it with my keys").changed() {
+            self.engine.edit(|c| c.combine = on);
+            self.engine.save();
+        }
+        let running = s.phase == Phase::Running;
+        if running && s.pad.slot.is_some_and(|slot| slot > 0) {
+            let text = format!(
+                "Games see Azoth Pad as controller {}, so it may be player {}. Press Stop, turn your real controller off, press Start, then turn it back on.",
+                s.pad.slot.unwrap_or(0) + 1, s.pad.slot.unwrap_or(0) + 1
+            );
+            ui.label(RichText::new(text).size(13.0).color(WARN));
+        } else if !on {
+            hint(ui, "Lets a game use both as one player.");
+        } else if !running {
+            hint(ui, "For player 1: turn your controller off, press Start, then turn it back on.");
+        } else if s.pad.real.is_some() {
+            ui.label(RichText::new("Both are working as controller 1.").size(13.0).color(ACCENT));
+        } else {
+            hint(ui, "Now turn on your real controller. It has to be an Xbox controller, or act like one.");
+        }
     }
 
     /// Restart into a new version once it has been installed.
@@ -496,10 +567,10 @@ impl App {
             let mut new = cfg.clone();
             let mut done = false;
             ui.horizontal(|ui| {
-                title(ui, "Stick response");
+                title(ui, "Response");
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     if ui.button("Reset").clicked() {
-                        new.stick = StickConfig::default();
+                        new.stick = Response::default();
                         done = true;
                     }
                 });
@@ -526,11 +597,9 @@ impl App {
             };
             row("Ignore first", "Key travel ignored at the top of the press", &mut c.deadzone, 0.0..=0.5, true);
             row("Full tilt at", "Key travel that already counts as fully pressed", &mut c.saturation, 0.55..=1.0, true);
-            row("Curve", "Higher makes light presses move the stick less", &mut c.curve, 0.5..=3.0, false);
+            row("Curve", "Higher makes light presses do less", &mut c.curve, 0.5..=3.0, false);
             row("Minimum tilt", "Raise this if a game ignores small movements", &mut c.anti_deadzone, 0.0..=0.5, true);
-            ui.add_space(2.0);
-            done |= switch(ui, &mut new.stick.side, [(Side::Left, "Left stick"), (Side::Right, "Right stick")]);
-            done |= ui.checkbox(&mut new.block_keys, "Hide WASD from other programs while running").changed();
+            done |= ui.checkbox(&mut new.block_keys, "Hide these keys from other programs while running").changed();
             if new != *cfg {
                 let (stick, block) = (new.stick, new.block_keys);
                 self.engine.edit(|c| (c.stick, c.block_keys) = (stick, block));
@@ -581,61 +650,22 @@ impl App {
     }
 
     fn recording_page(&mut self, ui: &mut Ui, s: &Status) {
+        let Phase::Capturing { left } = s.phase else { return };
         card(ui, |ui| {
             ui.set_min_height(ui.available_height());
             ui.vertical_centered(|ui| {
-                ui.add_space(ui.available_height() * 0.08);
-                let (key, title, text, left) = match s.phase {
-                    Phase::LearnIntro { left } => (None, "Get ready".into(),
-                        "You will press W, A, S and D, one at a time.", Some((left, 6.0))),
-                    Phase::LearnReady { key, left } => (Some(key), format!("Next: {}", KEYS[key]),
-                        "Don't press anything yet.", Some((left, 2.0))),
-                    Phase::LearnPress { key, left } => (Some(key), format!("Press {} slowly", KEYS[key]),
-                        "All the way down, hold, then let go slowly. Follow the key below.", Some((left, 6.0))),
-                    Phase::Capturing { left } => (None, "Recording".into(),
-                        "Hold W, press and release D a few times, then swap: hold D and press W.", Some((left, 20.0))),
-                    _ => (None, "Working it out".into(), "This takes a few seconds.", None),
-                };
-                let pressing = matches!(s.phase, Phase::LearnPress { .. });
-                ui.label(RichText::new(title).font(bold(34.0)).color(if pressing { ACCENT } else { TEXT }));
-                ui.label(text);
-                ui.add_space(16.0);
-                if let Some((left, total)) = left {
-                    let (r, _) = ui.allocate_exact_size(vec2(300.0, 6.0), Sense::hover());
-                    ui.painter().rect_filled(r, 3, BACK);
-                    let fill = Rect::from_min_size(r.min, vec2(r.width() * (left / total).clamp(0.0, 1.0), r.height()));
-                    ui.painter().rect_filled(fill, 3, if pressing { ACCENT } else { DIM });
-                } else {
-                    ui.spinner();
-                }
-                if let (Some(key), Some((left, total))) = (key, left) {
-                    ui.add_space(14.0);
-                    let unit = 82.0;
-                    let (r, _) = ui.allocate_exact_size(vec2(unit * 3.0, unit * 2.1), Sense::hover());
-                    // Show the press to copy: down, hold, up.
-                    let t = 1.0 - left / total;
-                    let demo = ((t - 0.1) / 0.3).min((0.85 - t) / 0.3).clamp(0.0, 1.0);
-                    for (i, rect) in key_rects(r.min, unit).into_iter().enumerate() {
-                        draw_key(ui, rect, i, if i == key && pressing { demo } else { 0.0 }, i == key);
-                    }
-                }
-                ui.add_space(8.0);
-                if pressing || matches!(s.phase, Phase::Capturing { .. }) {
-                    hint(ui, &format!("{} reports from the keyboard", s.reports));
-                }
-                ui.add_space(8.0);
+                ui.add_space(ui.available_height() * 0.25);
+                ui.label(RichText::new("Recording").font(bold(34.0)).color(ACCENT));
+                ui.label("Press the keys that misbehave. Everything you press is recorded, so don't type anything private.");
+                ui.add_space(10.0);
+                hint(ui, &format!("{:.0} s left, {} reports from the keyboard", left.ceil(), s.reports));
+                ui.add_space(10.0);
                 if ui.button("Cancel").clicked() {
                     self.engine.send(Command::Stop);
                 }
             });
         });
     }
-}
-
-/// W, A, S, D in keyboard positions, `unit` apart.
-fn key_rects(at: Pos2, unit: f32) -> [Rect; 4] {
-    [(1.0, 0.0), (0.0, 1.05), (1.0, 1.05), (2.0, 1.05)]
-        .map(|(x, y)| Rect::from_min_size(at + vec2(x, y) * unit + vec2(unit, unit) * 0.04, vec2(unit, unit) * 0.92))
 }
 
 /// A soft round light.
@@ -653,16 +683,22 @@ fn glow(p: &egui::Painter, c: Pos2, radius: f32, color: Color32, strength: f32) 
     p.add(Shape::mesh(mesh));
 }
 
-/// A keycap that sinks into its socket as it is pressed.
-fn draw_key(ui: &Ui, socket: Rect, key: usize, depth: f32, bright: bool) {
+/// A keycap that sinks into its socket as it is pressed, or an empty socket.
+fn draw_key(ui: &Ui, socket: Rect, binding: Option<&Binding>, hue: Color32, depth: f32, lit: bool) {
     let p = ui.painter();
-    let (size, hue) = (socket.width(), HUES[key]);
+    let size = socket.width();
     let round = |f: f32| CornerRadius::same((size * f) as u8);
-    if depth > 0.0 {
-        glow(p, socket.center(), size * 0.95, hue, 0.45 * depth);
+    if depth > 0.0 || lit {
+        glow(p, socket.center(), size * 0.95, hue, 0.45 * depth.max(if lit { 0.4 } else { 0.0 }));
     }
     p.rect_filled(socket, round(0.12), BACK);
-    p.rect_stroke(socket, round(0.12), Stroke::new(1.5, lerp(LINE, hue, depth)), StrokeKind::Inside);
+    let edge = lerp(LINE, hue, if lit { 1.0 } else { depth });
+    p.rect_stroke(socket, round(0.12), Stroke::new(1.5, edge), StrokeKind::Inside);
+    let Some(binding) = binding else {
+        let ink = if lit { hue } else { DIM };
+        p.text(socket.center(), Align2::CENTER_CENTER, "+", bold(size * 0.42), ink);
+        return;
+    };
 
     // The cap: a darker skirt that shortens, and the face on top of it.
     let travel = size * 0.13;
@@ -673,11 +709,21 @@ fn draw_key(ui: &Ui, socket: Rect, key: usize, depth: f32, bright: bool) {
     let skirt = Rect::from_min_max(face.min - vec2(size * 0.03, 0.0), pos2(face.right() + size * 0.03, socket.bottom() - size * 0.06));
     p.rect_filled(skirt, round(0.12), lerp(Color32::from_rgb(24, 26, 32), hue, depth * 0.45));
     p.rect_filled(face, round(0.11), lerp(Color32::from_rgb(46, 50, 60), hue, depth * 0.85));
-    let ink = if depth > 0.45 { BACK } else if bright { TEXT } else { DIM };
-    p.text(face.center() - vec2(0.0, size * 0.08), Align2::CENTER_CENTER, KEYS[key], bold(size * 0.34), ink);
-    let small = if depth > 0.45 { BACK } else { DIM };
-    let text = format!("{:.0}%", depth * 100.0);
-    p.text(face.center() + vec2(0.0, size * 0.2), Align2::CENTER_CENTER, text, FontId::proportional((size * 0.17).max(11.0)), small);
+    let dark = depth > 0.45;
+    // Long names shrink to fit, and wrap at spaces.
+    let longest = binding.name.split(' ').map(|w| w.chars().count()).max().unwrap_or(1).max(1);
+    let two_lines = binding.name.contains(' ');
+    let text_size = (size * 1.25 / longest as f32).min(size * if two_lines { 0.2 } else { 0.34 }).max(8.0);
+    let color = if dark { BACK } else { TEXT };
+    let name = p.layout(binding.name.replace(' ', "\n"), bold(text_size), color, f32::INFINITY);
+    let show_depth = size > 40.0 && !two_lines;
+    let lift = if show_depth { size * 0.09 } else { 0.0 };
+    p.galley(face.center() - name.size() / 2.0 - vec2(0.0, lift), name, color);
+    if show_depth {
+        let text = format!("{:.0}%", depth * 100.0);
+        let small = FontId::proportional((size * 0.18).max(10.0));
+        p.text(face.center() + vec2(0.0, size * 0.22), Align2::CENTER_CENTER, text, small, if dark { BACK } else { DIM });
+    }
 }
 
 fn lerp(a: Color32, b: Color32, t: f32) -> Color32 {
@@ -685,14 +731,13 @@ fn lerp(a: Color32, b: Color32, t: f32) -> Color32 {
     Color32::from_rgb(mix(a.r(), b.r()), mix(a.g(), b.g()), mix(a.b(), b.b()))
 }
 
-/// Key travel across, stick tilt up, with a dot for every key being pressed.
-fn draw_curve(ui: &mut Ui, c: &StickConfig, depth: [f32; 4]) {
+/// Key travel across, output up, with a dot for every key being pressed.
+fn draw_curve(ui: &mut Ui, c: &Response, depth: [f32; ACTIONS]) {
     let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 118.0), Sense::hover());
     let p = ui.painter();
     p.rect_filled(rect, 4, BACK);
     let plot = Rect::from_min_max(rect.min + vec2(12.0, 12.0), rect.max - vec2(12.0, 24.0));
-    let tilt = |d: f32| c.position([d, 0.0, 0.0, 0.0]).1;
-    let at = |d: f32| pos2(plot.left() + d * plot.width(), plot.bottom() - tilt(d) * plot.height());
+    let at = |d: f32| pos2(plot.left() + d * plot.width(), plot.bottom() - c.single(d) * plot.height());
     for i in 0..=4 {
         let x = plot.left() + plot.width() * i as f32 / 4.0;
         p.line_segment([pos2(x, plot.top()), pos2(x, plot.bottom())], Stroke::new(1.0, RAISED));

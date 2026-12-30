@@ -1,4 +1,5 @@
-use crate::{decode::{Rule, KEYS}, stick::StickConfig};
+use crate::binding::{wasd, Binding};
+use crate::stick::Response;
 use anyhow::{bail, ensure, Context, Result};
 use serde::{Deserialize, Serialize};
 use std::path::Path;
@@ -16,8 +17,10 @@ const REFUSED: [u8; 6] = [0x7B, 0xB0, 0xC0, 0xFA, 0xFB, 0xFD];
 pub struct Config {
     /// USB product IDs to look for (vendor is always ASUS, 0B05).
     pub pids: Vec<u16>,
-    /// Hide W/A/S/D key presses from other programs while the stick is on.
+    /// Hide bound keys from other programs while the controller is on.
     pub block_keys: bool,
+    /// Add a real controller's input to the virtual one.
+    pub combine: bool,
     /// Commands sent once after connecting, as hex, report ID first.
     pub init: Vec<String>,
     /// Commands sent every `poll_ms`, for firmware that must be asked.
@@ -25,9 +28,8 @@ pub struct Config {
     pub poll_ms: u64,
     /// Usage page of the collection that commands are written to.
     pub command_usage_page: u16,
-    pub stick: StickConfig,
-    /// Written by key setup.
-    pub keys: Vec<Rule>,
+    pub stick: Response,
+    pub bindings: Vec<Binding>,
 }
 
 impl Default for Config {
@@ -35,12 +37,13 @@ impl Default for Config {
         Self {
             pids: vec![0x1C10, 0x1AD0],
             block_keys: true,
+            combine: false,
             init: vec![],
             poll: vec![],
             poll_ms: 4,
             command_usage_page: 0xFF00,
-            stick: StickConfig::default(),
-            keys: vec![],
+            stick: Response::default(),
+            bindings: wasd(false),
         }
     }
 }
@@ -49,9 +52,7 @@ impl Config {
     /// Read the file, or use defaults if there is none yet.
     pub fn load(path: &Path) -> Result<Self> {
         let cfg: Self = match std::fs::read_to_string(path) {
-            Ok(text) => {
-                toml::from_str(&text).with_context(|| format!("reading {}", path.display()))?
-            }
+            Ok(text) => parse(&text).with_context(|| format!("reading {}", path.display()))?,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Self::default(),
             Err(e) => return Err(e).with_context(|| format!("reading {}", path.display())),
         };
@@ -69,16 +70,23 @@ impl Config {
             .with_context(|| format!("writing {}", path.display()))
     }
 
-    /// Whether all four stick keys have been set up.
-    pub fn ready(&self) -> bool {
-        KEYS.iter().all(|k| self.keys.iter().any(|r| r.key == *k))
-    }
-
     /// The decoded (init, poll) commands.
     pub fn commands(&self) -> Result<(Vec<Command>, Vec<Command>)> {
         let all = |list: &[String]| list.iter().map(|s| parse_command(s)).collect::<Result<Vec<_>>>();
         Ok((all(&self.init)?, all(&self.poll)?))
     }
+}
+
+fn parse(text: &str) -> Result<Config> {
+    let mut table: toml::Table = text.parse()?;
+    // Version 0.4 and older: WASD only, on one stick, learned by watching.
+    table.remove("keys");
+    let side = table.get_mut("stick").and_then(|s| s.as_table_mut()).and_then(|s| s.remove("side"));
+    let mut cfg: Config = table.clone().try_into()?;
+    if !table.contains_key("bindings") && side.is_some_and(|s| s.as_str() == Some("right")) {
+        cfg.bindings = wasd(true);
+    }
+    Ok(cfg)
 }
 
 pub fn parse_command(text: &str) -> Result<Command> {
@@ -97,20 +105,22 @@ pub fn parse_command(text: &str) -> Result<Command> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::decode::Kind;
 
     #[test]
     fn round_trip() {
-        let cfg = Config {
-            init: vec!["00 25 01".into()],
-            keys: vec![Rule {
-                key: 'W', usage_page: 0xFF00, usage: 1, len: 64,
-                header: vec![(0, 0xA0), (3, 0x1A)],
-                offset: 4, kind: Kind::U16le, rest: 0, full: 350,
-            }],
-            ..Config::default()
-        };
-        assert_eq!(toml::from_str::<Config>(&toml::to_string(&cfg).unwrap()).unwrap(), cfg);
+        let cfg = Config { init: vec!["00 25 01".into()], bindings: wasd(true), ..Config::default() };
+        assert_eq!(parse(&toml::to_string(&cfg).unwrap()).unwrap(), cfg);
+        let none = Config { bindings: vec![], ..Config::default() };
+        assert_eq!(parse(&toml::to_string(&none).unwrap()).unwrap(), none);
+    }
+
+    #[test]
+    fn settings_from_older_versions_are_kept() {
+        let old = "block_keys = false\n[stick]\nside = \"right\"\ndeadzone = 0.0\n[[keys]]\nkey = \"W\"\n";
+        let cfg = parse(old).unwrap();
+        assert_eq!((cfg.block_keys, cfg.stick.deadzone), (false, 0.0));
+        assert_eq!(cfg.bindings, wasd(true));
+        assert_eq!(parse("[stick]\nside = \"left\"\n").unwrap().bindings, wasd(false));
     }
 
     #[test]

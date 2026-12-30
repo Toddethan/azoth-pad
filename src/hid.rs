@@ -1,7 +1,7 @@
 //! Talking to the keyboard's vendor-specific HID collections.
 
 use anyhow::{bail, Context, Result};
-use azoth_pad::{decode::Frame, engine::Link};
+use azoth_pad::{engine::Link, report::Frame};
 use hidapi::{HidApi, HidDevice};
 use std::sync::mpsc::{channel, Receiver, RecvTimeoutError};
 use std::sync::{atomic::{AtomicBool, Ordering}, Arc};

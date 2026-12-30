@@ -1,35 +1,38 @@
-//! Key depths to stick position.
+//! Key depths to controller positions.
 
+use crate::binding::{Action, ACTIONS};
 use serde::{Deserialize, Serialize};
 
-#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum Side {
-    Left,
-    Right,
-}
-
+/// How key travel becomes stick tilt or trigger pull.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
-pub struct StickConfig {
-    pub side: Side,
+pub struct Response {
     /// Travel ignored at the top of a key, as a fraction of full travel.
     pub deadzone: f32,
     /// Travel at which a key already counts as fully pressed.
     pub saturation: f32,
     /// 1.0 is linear; higher gives finer control of light presses.
     pub curve: f32,
-    /// Smallest stick output, to jump over a game's own deadzone.
+    /// Smallest output, to jump over a game's own deadzone.
     pub anti_deadzone: f32,
 }
 
-impl Default for StickConfig {
+impl Default for Response {
     fn default() -> Self {
-        Self { side: Side::Left, deadzone: 0.05, saturation: 0.95, curve: 1.0, anti_deadzone: 0.0 }
+        Self { deadzone: 0.05, saturation: 0.95, curve: 1.0, anti_deadzone: 0.0 }
     }
 }
 
-impl StickConfig {
+/// Everything the keys (or a real controller) say about sticks and triggers.
+/// Sticks are (x, y) with up and right positive; triggers go from 0 to 1.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Output {
+    pub left: (f32, f32),
+    pub right: (f32, f32),
+    pub triggers: (f32, f32),
+}
+
+impl Response {
     pub fn validate(&self) -> Result<(), String> {
         let ok = self.deadzone >= 0.0
             && self.deadzone < self.saturation
@@ -38,28 +41,78 @@ impl StickConfig {
             && self.curve.is_finite()
             && (0.0..1.0).contains(&self.anti_deadzone);
         ok.then_some(()).ok_or_else(|| {
-            "[stick] needs 0 <= deadzone < saturation <= 1, curve > 0 and 0 <= anti_deadzone < 1"
-                .into()
+            "[stick] needs 0 <= deadzone < saturation <= 1, curve > 0 and 0 <= anti_deadzone < 1".into()
         })
     }
 
-    /// `depth` is W, A, S, D from 0 to 1. Returns (x, y), up and right positive.
-    pub fn position(&self, depth: [f32; 4]) -> (f32, f32) {
-        let [w, a, s, d] = depth
-            .map(|v| ((v - self.deadzone) / (self.saturation - self.deadzone)).clamp(0.0, 1.0));
-        let (x, y) = (d - a, w - s);
+    fn travel(&self, depth: f32) -> f32 {
+        ((depth - self.deadzone) / (self.saturation - self.deadzone)).clamp(0.0, 1.0)
+    }
+
+    fn shape(&self, amount: f32) -> f32 {
+        if amount <= 0.0 {
+            return 0.0;
+        }
+        self.anti_deadzone + (1.0 - self.anti_deadzone) * amount.min(1.0).powf(self.curve)
+    }
+
+    /// Output for a single key, from 0 to 1.
+    pub fn single(&self, depth: f32) -> f32 {
+        self.shape(self.travel(depth))
+    }
+
+    fn stick(&self, [up, left, down, right]: [f32; 4]) -> (f32, f32) {
+        let (x, y) = (self.travel(right) - self.travel(left), self.travel(up) - self.travel(down));
         let len = x.hypot(y);
         if len == 0.0 {
             return (0.0, 0.0);
         }
         // Shape the length, not each axis, so the direction stays true.
-        let out = self.anti_deadzone + (1.0 - self.anti_deadzone) * len.min(1.0).powf(self.curve);
+        let out = self.shape(len);
         (x / len * out, y / len * out)
+    }
+
+    /// `depth` is indexed by `Action`.
+    pub fn output(&self, depth: &[f32; ACTIONS]) -> Output {
+        let at = |a: Action| depth[a as usize];
+        Output {
+            left: self.stick([Action::LeftUp, Action::LeftLeft, Action::LeftDown, Action::LeftRight].map(at)),
+            right: self.stick([Action::RightUp, Action::RightLeft, Action::RightDown, Action::RightRight].map(at)),
+            triggers: (self.single(at(Action::LeftTrigger)), self.single(at(Action::RightTrigger))),
+        }
+    }
+}
+
+impl Output {
+    /// Combine keys with a real controller. A stick or trigger the keys don't
+    /// touch passes through unchanged.
+    pub fn plus(self, real: Output) -> Output {
+        let stick = |keys: (f32, f32), real: (f32, f32)| {
+            if keys == (0.0, 0.0) {
+                return real;
+            }
+            let (x, y) = (keys.0 + real.0, keys.1 + real.1);
+            let over = x.hypot(y).max(1.0);
+            (x / over, y / over)
+        };
+        Output {
+            left: stick(self.left, real.left),
+            right: stick(self.right, real.right),
+            triggers: (self.triggers.0.max(real.triggers.0), self.triggers.1.max(real.triggers.1)),
+        }
     }
 }
 
 pub fn to_axis(v: f32) -> i16 {
     (v.clamp(-1.0, 1.0) * i16::MAX as f32).round() as i16
+}
+
+pub fn from_axis(v: i16) -> f32 {
+    (v as f32 / i16::MAX as f32).max(-1.0)
+}
+
+pub fn to_trigger(v: f32) -> u8 {
+    (v.clamp(0.0, 1.0) * 255.0).round() as u8
 }
 
 #[cfg(test)]
@@ -70,18 +123,47 @@ mod tests {
         assert!((a.0 - b.0).abs() < 1e-3 && (a.1 - b.1).abs() < 1e-3, "{a:?} != {b:?}");
     }
 
+    fn keys(list: &[(Action, f32)]) -> [f32; ACTIONS] {
+        let mut d = [0.0; ACTIONS];
+        list.iter().for_each(|(a, v)| d[*a as usize] = *v);
+        d
+    }
+
     #[test]
-    fn positions() {
-        let c = StickConfig::default();
-        near(c.position([0.0; 4]), (0.0, 0.0));
-        near(c.position([0.04, 0.0, 0.0, 0.0]), (0.0, 0.0));
-        near(c.position([1.0, 0.0, 0.0, 0.0]), (0.0, 1.0));
-        near(c.position([0.0, 0.5, 0.0, 0.0]), (-0.5, 0.0));
-        near(c.position([1.0, 0.0, 0.0, 1.0]), (0.7071, 0.7071));
-        near(c.position([1.0, 0.0, 1.0, 0.0]), (0.0, 0.0));
-        let c = StickConfig { curve: 2.0, anti_deadzone: 0.2, ..c };
-        near(c.position([0.5, 0.0, 0.0, 0.0]), (0.0, 0.4));
-        near(c.position([0.0, 0.0, 1.0, 0.0]), (0.0, -1.0));
+    fn sticks_and_triggers() {
+        use Action::*;
+        let c = Response::default();
+        assert_eq!(c.output(&[0.0; ACTIONS]), Output::default());
+        near(c.output(&keys(&[(LeftUp, 0.04)])).left, (0.0, 0.0));
+        near(c.output(&keys(&[(LeftUp, 1.0)])).left, (0.0, 1.0));
+        near(c.output(&keys(&[(LeftUp, 1.0), (LeftRight, 1.0)])).left, (0.7071, 0.7071));
+        near(c.output(&keys(&[(LeftUp, 1.0), (LeftDown, 1.0)])).left, (0.0, 0.0));
+        let o = c.output(&keys(&[(RightLeft, 0.5), (RightTrigger, 0.5)]));
+        near(o.right, (-0.5, 0.0));
+        near(o.triggers, (0.0, 0.5));
+        assert_eq!(o.left, (0.0, 0.0));
+        let c = Response { curve: 2.0, anti_deadzone: 0.2, ..c };
+        near(c.output(&keys(&[(LeftUp, 0.5)])).left, (0.0, 0.4));
+        near((c.single(0.5), c.single(0.0)), (0.4, 0.0));
+    }
+
+    #[test]
+    fn combining_with_a_real_controller() {
+        let real = Output { left: (0.9, 0.8), right: (0.01, 0.0), triggers: (0.3, 0.9) };
+        // Untouched: exactly what the real controller says, even past the circle.
+        assert_eq!(Output::default().plus(real), real);
+        let keys = Output { left: (-0.5, 0.0), right: (0.0, 1.0), triggers: (0.6, 0.1) };
+        let both = keys.plus(real);
+        near(both.left, (0.4, 0.8));
+        near(both.right, (0.01, 1.0));
+        near(both.triggers, (0.6, 0.9));
+        assert!(both.right.0.hypot(both.right.1) <= 1.0001);
+    }
+
+    #[test]
+    fn numbers_for_the_driver() {
         assert_eq!((to_axis(1.0), to_axis(-1.0), to_axis(0.0)), (32767, -32767, 0));
+        assert_eq!((from_axis(i16::MAX), from_axis(i16::MIN), from_axis(0)), (1.0, -1.0, 0.0));
+        assert_eq!((to_trigger(1.0), to_trigger(0.0)), (255, 0));
     }
 }
