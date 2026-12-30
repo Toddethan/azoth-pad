@@ -1,6 +1,7 @@
 //! A pretend keyboard and controller that behave like the real ones, for tests
 //! and for running the window on other systems.
 
+use crate::binding::MOUSE;
 use crate::config::Config;
 use crate::engine::{Handle, Link, Pad, PadInfo, Phase, Platform};
 use crate::report::Frame;
@@ -24,6 +25,7 @@ struct State {
     real: Option<Output>,
     unplugged: bool,
     escape: bool,
+    mouse: Vec<u16>,
 }
 
 #[derive(Clone, Default)]
@@ -44,6 +46,10 @@ impl Sim {
     }
     pub fn unplug(&self, yes: bool) {
         self.0.lock().unwrap().unplugged = yes;
+    }
+    /// Hold exactly these mouse buttons.
+    pub fn click(&self, buttons: &[u16]) {
+        self.0.lock().unwrap().mouse = buttons.to_vec();
     }
     pub fn escape(&self) {
         self.0.lock().unwrap().escape = true;
@@ -133,6 +139,9 @@ impl Platform for Sim {
     fn release_keys(&self) {}
     fn down(&self, scan: u16) -> bool {
         let s = self.0.lock().unwrap();
+        if scan >= MOUSE {
+            return s.mouse.contains(&(scan - MOUSE));
+        }
         LIST.iter().position(|k| k.1 == scan).is_some_and(|k| s.depth[k] > 0.3)
     }
     fn paused(&self) -> bool {

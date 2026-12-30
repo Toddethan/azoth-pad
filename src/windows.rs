@@ -62,13 +62,14 @@ impl Pad for XboxPad {
         let mut output = keys;
         let mut state = XGamepad::default();
         if let Some(r) = real {
-            state.buttons.raw = r.wButtons;
             output = keys.plus(Output {
                 left: (from_axis(r.sThumbLX), from_axis(r.sThumbLY)),
                 right: (from_axis(r.sThumbRX), from_axis(r.sThumbRY)),
                 triggers: (r.bLeftTrigger as f32 / 255.0, r.bRightTrigger as f32 / 255.0),
+                buttons: r.wButtons,
             });
         }
+        state.buttons.raw = output.buttons;
         (state.thumb_lx, state.thumb_ly) = (to_axis(output.left.0), to_axis(output.left.1));
         (state.thumb_rx, state.thumb_ry) = (to_axis(output.right.0), to_axis(output.right.1));
         (state.left_trigger, state.right_trigger) = (to_trigger(output.triggers.0), to_trigger(output.triggers.1));
@@ -118,7 +119,7 @@ impl Platform for Windows {
 
     fn take_keys(&self, scans: &[u16], block: bool) -> Result<()> {
         self.hook()?;
-        keys::take(scans, block);
+        keys::take(scans, block)?;
         if !keys::ACTIVE.swap(true, Relaxed) {
             keys::PAUSED.store(false, Relaxed);
         }
@@ -128,6 +129,7 @@ impl Platform for Windows {
     fn release_keys(&self) {
         keys::ACTIVE.store(false, Relaxed);
         keys::stop_catching();
+        keys::release_mouse();
     }
 
     fn down(&self, scan: u16) -> bool {

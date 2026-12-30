@@ -161,6 +161,14 @@ impl Handle {
         c.0 += 1;
     }
 
+    /// Bind something the window caught itself: a mouse button.
+    pub fn bind(&self, new: Binding) {
+        let mut note = String::new();
+        self.edit(|c| note = assign(&mut c.bindings, new));
+        self.note(Some(Note::Info(note)));
+        self.save();
+    }
+
     pub fn save(&self) {
         if let Err(e) = self.config().save(&self.shared.path) {
             self.note(Some(Note::Error(format!("{e:#}"))));
@@ -276,12 +284,18 @@ impl<P: Platform> Engine<P> {
         self.platform.take_keys(&scans(&cfg), cfg.block_keys)?;
         self.update(|s| (s.phase, s.driver) = (Phase::Running, true));
 
-        let ids = |c: &Config| c.bindings.iter().map(|b| b.key).collect::<Vec<_>>();
+        // Which bindings use key depth. The rest are simply on or off.
+        let uses_depth = |c: &Config| -> Vec<usize> {
+            (0..c.bindings.len()).filter(|&i| c.bindings[i].key != 0 && c.bindings[i].action.button().is_none()).collect()
+        };
+        let ids = |c: &Config, deep: &[usize]| deep.iter().map(|&i| c.bindings[i].key).collect::<Vec<_>>();
+        let mut deep = uses_depth(&cfg);
         let mut last = Instant::now();
         // One entry per binding.
         let mut depth = vec![0f32; cfg.bindings.len()];
-        let mut tracker = Tracker::new(depth.len());
-        let mut stream = Stream::new(ids(&cfg), last);
+        let mut tracker = Tracker::new(deep.len());
+        let mut stream = Stream::new(ids(&cfg, &deep), last);
+        let mut glide = [0.0; ACTIONS];
         let mut next_poll = last;
         let mut next_retry = last;
         loop {
@@ -295,8 +309,9 @@ impl<P: Platform> Engine<P> {
             if let Some((v, new)) = newer {
                 if new.bindings != cfg.bindings {
                     depth = vec![0.0; new.bindings.len()];
-                    tracker = Tracker::new(depth.len());
-                    stream = Stream::new(ids(&new), Instant::now());
+                    deep = uses_depth(&new);
+                    tracker = Tracker::new(deep.len());
+                    stream = Stream::new(ids(&new, &deep), Instant::now());
                 }
                 (version, cfg) = (v, new);
                 self.platform.take_keys(&scans(&cfg), cfg.block_keys)?;
@@ -318,7 +333,7 @@ impl<P: Platform> Engine<P> {
                             let now = Instant::now();
                             // Other keys are none of our business, so they are
                             // not recorded either.
-                            if let Some(i) = cfg.bindings.iter().position(|b| b.key == key) {
+                            if let Some(i) = deep.iter().position(|&i| cfg.bindings[i].key == key) {
                                 recent.push(format!("KEY {key:02X} {d:.3}"));
                                 tracker.report(i, d, now);
                                 stream.report(i, d, now);
@@ -335,33 +350,40 @@ impl<P: Platform> Engine<P> {
             let now = Instant::now();
             if lost {
                 link = None;
-                tracker = Tracker::new(cfg.bindings.len());
-                stream = Stream::new(ids(&cfg), now);
+                tracker = Tracker::new(deep.len());
+                stream = Stream::new(ids(&cfg, &deep), now);
                 next_retry = now + Duration::from_secs(1);
             } else if link.is_none() && !digital && now >= next_retry {
                 link = self.connect(&cfg).ok();
                 next_retry = now + Duration::from_secs(1);
             }
-            let mut down: Vec<bool> = cfg.bindings.iter().map(|b| self.platform.down(b.scan)).collect();
+            let down: Vec<bool> = cfg.bindings.iter().map(|b| self.platform.down(b.scan)).collect();
+            for (d, on) in depth.iter_mut().zip(&down) {
+                *d = *on as u8 as f32;
+            }
             if digital {
                 // Glide to full over 80 ms, so taps give small movements.
                 let step = (now - last).as_secs_f32() / 0.08;
-                for (d, on) in depth.iter_mut().zip(&down) {
-                    *d = (*d + if *on { step } else { -step }).clamp(0.0, 1.0);
+                for (&i, g) in deep.iter().zip(&mut glide) {
+                    *g = (*g + if down[i] { step } else { -step }).clamp(0.0, 1.0);
+                    depth[i] = *g;
                 }
             } else if let Some(k) = &link {
-                if let Some(c) = stream.next(&down, now) {
+                let mut touched: Vec<bool> = deep.iter().map(|&i| down[i]).collect();
+                if let Some(c) = stream.next(&touched, now) {
                     recent.push(format!("ASK {:02X}", c[5]));
                     // A dead link shows up as a disconnect on the next read.
                     let _ = k.send(&[c]);
                 }
                 recent.keys(&cfg.bindings, &down);
-                for (d, a) in down.iter_mut().zip(stream.active()) {
-                    *d |= a;
+                for (t, a) in touched.iter_mut().zip(stream.active()) {
+                    *t |= a;
                 }
-                depth = tracker.depths(&down, now);
+                for (&i, d) in deep.iter().zip(tracker.depths(&touched, now)) {
+                    depth[i] = d;
+                }
             } else {
-                depth.fill(0.0);
+                deep.iter().for_each(|&i| depth[i] = 0.0);
             }
             last = now;
             let paused = self.platform.paused();
@@ -382,7 +404,9 @@ impl<P: Platform> Engine<P> {
 
     fn bind(&self, action: Action) -> Job<String> {
         const NO_DEPTH: &str = "The keyboard sent no depth for that key. Close Gear Link, use the USB cable, and try again.";
-        let link = self.connect(&self.config())?;
+        // Buttons are only on or off, so any keyboard will do.
+        let wants_depth = action.button().is_none();
+        let link = if wants_depth { Some(self.connect(&self.config())?) } else { None };
         self.platform.catch_key()?;
         let end = Instant::now() + self.timing.bind;
         // The key the keyboard is reporting, and the one Windows saw.
@@ -400,14 +424,15 @@ impl<P: Platform> Engine<P> {
                 return Ok(Err(End::Stopped));
             }
             self.update(|s| s.phase = Phase::Binding { action, left: (end - now).as_secs_f32() });
-            match link.recv(Duration::from_millis(5)) {
-                Ok(f) => {
-                    if let Some((key, depth)) = key_depth(&f).filter(|k| k.1 > 0.0) {
-                        reported = Some((key, depth, now));
+            match link.as_ref().map(|l| l.recv(Duration::from_millis(5))) {
+                Some(Ok(f)) => {
+                    if let Some((key, _)) = key_depth(&f).filter(|k| k.1 > 0.0) {
+                        reported = Some((key, now));
                     }
                 }
-                Err(RecvTimeoutError::Timeout) => {}
-                Err(RecvTimeoutError::Disconnected) => bail!("The keyboard disconnected."),
+                None => sleep(Duration::from_millis(5)),
+                Some(Err(RecvTimeoutError::Timeout)) => {}
+                Some(Err(RecvTimeoutError::Disconnected)) => bail!("The keyboard disconnected."),
             }
             if caught.is_none() {
                 caught = self.platform.caught_key().map(|scan| (scan, now));
@@ -416,26 +441,28 @@ impl<P: Platform> Engine<P> {
                 }
             }
             let Some((scan, pressed)) = caught else { continue };
-            if now - pressed > Duration::from_secs(1) {
-                bail!(NO_DEPTH);
-            }
-            // A moment later the newest report is about the key just pressed,
-            // not about one released right before it.
-            let Some((key, _, seen)) = reported else { continue };
-            if now - pressed < Duration::from_millis(40) || seen < pressed {
-                continue;
-            }
+            let key = if wants_depth {
+                if now - pressed > Duration::from_secs(1) {
+                    bail!(NO_DEPTH);
+                }
+                // A moment later the newest report is about the key just
+                // pressed, not about one released right before it.
+                match reported {
+                    Some((key, seen)) if seen >= pressed && now - pressed >= Duration::from_millis(40) => key,
+                    _ => continue,
+                }
+            } else {
+                0
+            };
             let name = self.platform.key_name(scan);
-            let (cfg, before) = {
+            let (cfg, note) = {
                 let mut c = lock(&self.shared.config);
                 c.0 += 1;
-                let new = Binding { action, key, scan, name: name.clone() };
-                let before = bind(&mut c.1.bindings, new);
-                (c.1.clone(), before)
+                let note = assign(&mut c.1.bindings, Binding { action, key, scan, name });
+                (c.1.clone(), note)
             };
             cfg.save(&self.shared.path)?;
-            let moved = before.map_or(String::new(), |b| format!(" It no longer does {}.", b.name()));
-            return Ok(Ok(format!("{name} is now {}.{moved}", action.name())));
+            return Ok(Ok(note));
         }
     }
 
@@ -465,6 +492,15 @@ impl<P: Platform> Engine<P> {
     }
 }
 
+/// Add a binding and describe what changed.
+fn assign(list: &mut Vec<Binding>, new: Binding) -> String {
+    let done = format!("{} is now {}.", new.name, new.action.name());
+    match bind(list, new) {
+        Some(before) => format!("{done} It no longer does {}.", before.name()),
+        None => done,
+    }
+}
+
 /// The last 30 seconds of an analog session: what the keyboard said about the
 /// bound keys, and nothing about any other key. Saved on Stop so problems can
 /// be looked into afterwards.
@@ -490,8 +526,8 @@ impl Recent {
     fn keys(&mut self, bindings: &[Binding], down: &[bool]) {
         if self.down != down {
             self.down = down.to_vec();
-            let held: Vec<_> = bindings.iter().zip(down).filter(|b| *b.1).map(|b| format!("{:02X}", b.0.key)).collect();
-            self.push(format!("DOWN [{}]", held.join(" ")));
+            let held: Vec<_> = bindings.iter().zip(down).filter(|b| *b.1).map(|b| b.0.name.as_str()).collect();
+            self.push(format!("DOWN [{}]", held.join(", ")));
         }
     }
 
@@ -539,7 +575,7 @@ mod tests {
             let got = h.status().depth;
             (0..ACTIONS).all(|i| (got[i] - all[i]).abs() < 0.03)
         };
-        use Action::*;
+        use Action::{LeftLeft, LeftRight, LeftUp};
         h.send(Command::Start { digital: false });
         wait("running", || h.status().phase == Phase::Running);
         sim.hold(&[(W, 0.8)]);
@@ -611,6 +647,39 @@ mod tests {
         // Only bound keys are ever written to disk.
         let log = std::fs::read_to_string(dir.join("capture-run.txt")).unwrap();
         assert!(log.contains("KEY 12") && !log.contains("KEY 21 "));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn buttons_and_the_mouse() {
+        use crate::binding::mouse;
+        let (sim, h, dir) = start("buttons");
+        // Buttons don't need depth, so they bind without the keyboard's help.
+        sim.unplug(true);
+        h.send(Command::Bind(Action::A));
+        wait("asking", || matches!(h.status().phase, Phase::Binding { .. }));
+        sim.hold(&[(SPACE, 0.9)]);
+        wait("bound", || h.status().phase == Phase::Idle);
+        assert_eq!(h.status().note, Some(Note::Info("Space is now A.".into())));
+        sim.hold(&[]);
+        sim.unplug(false);
+        h.bind(mouse(Action::RightTrigger, 0));
+        h.bind(mouse(Action::B, 1));
+        h.bind(mouse(Action::Y, 1));
+        assert_eq!(h.status().note, Some(Note::Info("Right click is now Y. It no longer does B.".into())));
+
+        h.send(Command::Start { digital: false });
+        sim.hold(&[(SPACE, 0.9), (W, 0.6), (D, 0.5)]);
+        sim.click(&[0, 1]);
+        wait("everything at once", || {
+            let (o, d) = (sim.pad(), h.status().depth);
+            o.buttons == 0x9000 && o.triggers.1 == 1.0 && (d[W] - 0.6).abs() < 0.03 && (d[D] - 0.5).abs() < 0.03
+        });
+        sim.click(&[]);
+        sim.hold(&[]);
+        wait("released", || sim.pad() == Output::default());
+        h.send(Command::Stop);
+        wait("stopped", || h.status().phase == Phase::Idle);
         std::fs::remove_dir_all(dir).unwrap();
     }
 

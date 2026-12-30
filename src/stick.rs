@@ -30,6 +30,8 @@ pub struct Output {
     pub left: (f32, f32),
     pub right: (f32, f32),
     pub triggers: (f32, f32),
+    /// XInput button bits.
+    pub buttons: u16,
 }
 
 impl Response {
@@ -79,6 +81,7 @@ impl Response {
             left: self.stick([Action::LeftUp, Action::LeftLeft, Action::LeftDown, Action::LeftRight].map(at)),
             right: self.stick([Action::RightUp, Action::RightLeft, Action::RightDown, Action::RightRight].map(at)),
             triggers: (self.single(at(Action::LeftTrigger)), self.single(at(Action::RightTrigger))),
+            buttons: Action::ALL.iter().filter(|a| at(**a) > 0.5).filter_map(|a| a.button()).fold(0, |all, b| all | b),
         }
     }
 }
@@ -99,6 +102,7 @@ impl Output {
             left: stick(self.left, real.left),
             right: stick(self.right, real.right),
             triggers: (self.triggers.0.max(real.triggers.0), self.triggers.1.max(real.triggers.1)),
+            buttons: self.buttons | real.buttons,
         }
     }
 }
@@ -141,7 +145,8 @@ mod tests {
         let o = c.output(&keys(&[(RightLeft, 0.5), (RightTrigger, 0.5)]));
         near(o.right, (-0.5, 0.0));
         near(o.triggers, (0.0, 0.5));
-        assert_eq!(o.left, (0.0, 0.0));
+        assert_eq!((o.left, o.buttons), ((0.0, 0.0), 0));
+        assert_eq!(c.output(&keys(&[(A, 1.0), (PadUp, 1.0)])).buttons, 0x1001);
         let c = Response { curve: 2.0, anti_deadzone: 0.2, ..c };
         near(c.output(&keys(&[(LeftUp, 0.5)])).left, (0.0, 0.4));
         near((c.single(0.5), c.single(0.0)), (0.4, 0.0));
@@ -149,14 +154,15 @@ mod tests {
 
     #[test]
     fn combining_with_a_real_controller() {
-        let real = Output { left: (0.9, 0.8), right: (0.01, 0.0), triggers: (0.3, 0.9) };
+        let real = Output { left: (0.9, 0.8), right: (0.01, 0.0), triggers: (0.3, 0.9), buttons: 0x10 };
         // Untouched: exactly what the real controller says, even past the circle.
         assert_eq!(Output::default().plus(real), real);
-        let keys = Output { left: (-0.5, 0.0), right: (0.0, 1.0), triggers: (0.6, 0.1) };
+        let keys = Output { left: (-0.5, 0.0), right: (0.0, 1.0), triggers: (0.6, 0.1), buttons: 0x1000 };
         let both = keys.plus(real);
         near(both.left, (0.4, 0.8));
         near(both.right, (0.01, 1.0));
         near(both.triggers, (0.6, 0.9));
+        assert_eq!(both.buttons, 0x1010);
         assert!(both.right.0.hypot(both.right.1) <= 1.0001);
     }
 

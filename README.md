@@ -1,6 +1,6 @@
 # Azoth Pad
 
-A Windows app that turns keys on a ROG Azoth 96 HE into an Xbox controller, using how far each key is pressed. Any key can be a stick direction or a trigger, and a real controller can be combined with them.
+A Windows app that turns keys on a ROG Azoth 96 HE into an Xbox controller, using how far each key is pressed. Any key or mouse button can be any part of the controller, and a real controller can be combined with them.
 
 ## Get it
 
@@ -11,7 +11,7 @@ The app isn't signed, so Windows may warn you the first time.
 1. If the app says the driver is missing, press **Install driver**.
 2. Connect the keyboard by **USB cable** and close ASUS Gear Link, which sends the same commands.
 3. Press **Start**. W, A, S and D move the left stick.
-4. To change a key, press **Stop**, click it in the picture, then press the new one. **+** is a free spot.
+4. To change a key, press **Stop**, click it in the picture, then press the new one, or click the box that appears with a mouse button. **+** is a free spot. The **Buttons** tab has everything besides sticks and triggers.
 
 **On/off keys** ignores depth. Ctrl+F9 pauses and resumes the keys, even inside a game.
 
@@ -37,7 +37,8 @@ Tick **Combine it with my keys** to have a game see both as one player. Games us
 ## Good to know
 
 - Windows sees an Xbox **360** controller, the Xbox type ViGEmBus offers. Games read it through XInput, the same way as an Xbox One pad.
-- Bound keys are hidden from other programs while the controller is on, but some games may still see them.
+- Bound keys are hidden from other programs while the controller is on, but some games may still see them. Mouse buttons are only hidden while the game hides the pointer, so menus stay clickable.
+- Only keys on sticks and triggers use depth. Buttons, and anything on the mouse, are on or off.
 - Some anti-cheat systems object to virtual controllers or keyboard hooks. Check a game's rules before using this online.
 - Settings are in `%APPDATA%\azoth-pad\azoth-pad.toml`. If the keyboard isn't found, add its USB product ID to `pids` there.
 

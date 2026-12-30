@@ -3,7 +3,7 @@
 //! Everything is laid out for a fixed base size and zoomed to fit the window.
 //! Wide windows get two columns, tall ones a single column.
 
-use azoth_pad::binding::{Action, Binding, ACTIONS};
+use azoth_pad::binding::{mouse, Action, Binding, ACTIONS};
 use azoth_pad::config::{parse_command, Config};
 use azoth_pad::engine::{Command, Handle, Note, Phase, Status};
 use azoth_pad::stick::{Output, Response};
@@ -29,18 +29,22 @@ const HUES: [Color32; ACTIONS] = [
     ACCENT, Color32::from_rgb(70, 208, 255), Color32::from_rgb(255, 171, 64), Color32::from_rgb(255, 94, 156),
     Color32::from_rgb(255, 226, 92), Color32::from_rgb(72, 232, 190), Color32::from_rgb(255, 122, 92), Color32::from_rgb(196, 140, 255),
     Color32::from_rgb(120, 160, 255), Color32::from_rgb(240, 240, 245),
+    // A, B, X, Y in the colours people know them by.
+    Color32::from_rgb(110, 220, 110), Color32::from_rgb(255, 100, 100), Color32::from_rgb(90, 160, 255), Color32::from_rgb(255, 210, 80),
+    ACCENT, ACCENT, ACCENT, ACCENT, ACCENT, ACCENT, ACCENT, ACCENT, ACCENT, ACCENT, ACCENT,
 ];
 
 /// Seconds of history in the graph, and of trail behind the stick.
 const GRAPH: f64 = 5.0;
 const TRAIL: f64 = 0.45;
 
-const WIDE: egui::Vec2 = vec2(980.0, 770.0);
+const WIDE: egui::Vec2 = vec2(980.0, 790.0);
 const TALL: egui::Vec2 = vec2(460.0, 760.0);
 
 pub struct App {
     engine: Handle,
     digital: bool,
+    buttons_tab: bool,
     init_text: String,
     poll_text: String,
     unsaved: bool,
@@ -108,6 +112,7 @@ impl App {
         let cfg = engine.config();
         Self {
             digital: false,
+            buttons_tab: false,
             init_text: cfg.init.join("\n"),
             poll_text: cfg.poll.join("\n"),
             engine,
@@ -182,7 +187,7 @@ impl eframe::App for App {
                 });
             } else {
                 egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
-                    self.play_card(ui, &status, &cfg, 510.0);
+                    self.play_card(ui, &status, &cfg, 550.0);
                     self.side(ui, &status, &cfg);
                 });
             }
@@ -316,8 +321,14 @@ impl App {
         card(ui, |ui| {
             let extra = if s.silent { 44.0 } else { 0.0 };
             // Whatever the controls below don't need goes to the picture.
-            let picture = (height - 26.0 - 146.0 - extra).max(280.0);
-            if let Some(action) = self.picture(ui, s, cfg, picture) {
+            let picture = (height - 26.0 - 186.0 - extra).max(280.0);
+            switch(ui, &mut self.buttons_tab, [(false, "Sticks and triggers"), (true, "Buttons")]);
+            let clicked = if self.buttons_tab {
+                self.buttons(ui, s, cfg, picture)
+            } else {
+                self.picture(ui, s, cfg, picture)
+            };
+            if let Some(action) = clicked {
                 self.engine.send(Command::Bind(action));
             }
             ui.add_space(4.0);
@@ -333,8 +344,8 @@ impl App {
             hint(ui, match (running, self.digital) {
                 (true, _) if s.paused => "Paused. Ctrl+F9 resumes.",
                 (true, _) => "Ctrl+F9 pauses, even inside a game. Press Stop to change keys.",
-                (_, true) => "Each key is fully on or off. Click a key above to change it.",
-                _ => "Output follows how far you press. Click a key above to change it.",
+                (_, true) => "Each key is fully on or off. Click a spot above to change it.",
+                _ => "Sticks and triggers follow how far you press. Click a spot to change it.",
             });
             let (fill, ink, text) = if running { (RAISED, TEXT, "STOP") } else { (ACCENT, BACK, "START") };
             let (rect, r) = ui.allocate_exact_size(vec2(ui.available_width(), 44.0), Sense::click());
@@ -355,20 +366,87 @@ impl App {
 
     /// Shown in place of the start button while waiting for a key.
     fn choose_key(&mut self, ui: &mut Ui, cfg: &Config, action: Action, left: f32) {
-        ui.label(RichText::new(format!("Press a key for {}", action.name())).font(bold(20.0)).color(HUES[action as usize]));
-        hint(ui, &format!("Press it all the way down. Esc cancels. {:.0} s", left.ceil()));
-        ui.add_space(4.0);
+        let hue = HUES[action as usize];
+        ui.label(RichText::new(format!("Press a key for {}", action.name())).font(bold(20.0)).color(hue));
+        let how = if action.button().is_some() { "" } else { "all the way down " };
+        hint(ui, &format!("Press it {how}within {:.0} s. Esc cancels.", left.ceil()));
+        // Any mouse button counts, but only in here, so Cancel can be clicked.
+        let (rect, r) = ui.allocate_exact_size(vec2(ui.available_width(), 34.0), Sense::hover());
+        ui.painter().rect_filled(rect, 4, if r.hovered() { LINE } else { RAISED });
+        ui.painter().rect_stroke(rect, 4, Stroke::new(1.0, hue), StrokeKind::Inside);
+        ui.painter().text(rect.center(), Align2::CENTER_CENTER, "Or click here with a mouse button", FontId::proportional(14.0), TEXT);
+        use egui::PointerButton::{Extra1, Extra2, Middle, Primary, Secondary};
+        let pressed = ui.input(|i| {
+            [Primary, Secondary, Middle, Extra1, Extra2].iter().position(|b| i.pointer.button_pressed(*b))
+        });
+        if let Some(button) = pressed.filter(|_| r.hovered()) {
+            self.engine.send(Command::Stop);
+            self.engine.bind(mouse(action, button));
+        }
         ui.horizontal(|ui| {
             if ui.button("Cancel").clicked() {
                 self.engine.send(Command::Stop);
             }
             let bound = cfg.bindings.iter().any(|b| b.action == action);
-            if bound && ui.button("Remove key").clicked() {
+            if bound && ui.button("Remove").clicked() {
                 self.engine.send(Command::Stop);
                 self.engine.edit(|c| c.bindings.retain(|b| b.action != action));
                 self.engine.save();
             }
         });
+    }
+
+    /// One spot on the controller. Returns whether it was clicked to change it.
+    fn spot(&self, ui: &mut Ui, s: &Status, cfg: &Config, action: Action, centre: Pos2, size: f32) -> bool {
+        let choosing = matches!(s.phase, Phase::Binding { action: a, .. } if a == action);
+        let binding = cfg.bindings.iter().find(|b| b.action == action);
+        let socket = Rect::from_center_size(centre, vec2(size, size));
+        let r = ui.interact(socket, ui.scope_id().with(action as usize), Sense::click());
+        let can_change = s.phase == Phase::Idle;
+        let label = format!("{}: {}", action.name(), binding.map_or("nothing", |b| &b.name));
+        r.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, can_change, &label));
+        let lit = choosing || (can_change && (r.hovered() || r.has_focus()));
+        // A real controller's buttons light up too.
+        let real = action.button().is_some_and(|b| s.pad.output.buttons & b != 0);
+        let depth = s.depth[action as usize].max(real as u8 as f32);
+        draw_key(ui, socket, binding, HUES[action as usize], depth, lit, action.button().is_none());
+        can_change && r.on_hover_text(format!("Click to change {}", action.name())).clicked()
+    }
+
+    /// The rest of the controller, laid out like the real thing.
+    fn buttons(&self, ui: &mut Ui, s: &Status, cfg: &Config, height: f32) -> Option<Action> {
+        const PLACES: [(Action, f32, f32, &str); 15] = [
+            (Action::LeftBumper, 0.85, 0.6, "LB"),
+            (Action::View, 3.3, 0.6, "View"),
+            (Action::Xbox, 4.5, 0.6, "Xbox"),
+            (Action::Menu, 5.7, 0.6, "Menu"),
+            (Action::RightBumper, 8.15, 0.6, "RB"),
+            (Action::PadUp, 1.95, 2.25, "Up"),
+            (Action::PadLeft, 0.75, 3.55, "Left"),
+            (Action::PadRight, 3.15, 3.55, "Right"),
+            (Action::PadDown, 1.95, 4.85, "Down"),
+            (Action::Y, 7.05, 2.25, "Y"),
+            (Action::X, 5.85, 3.55, "X"),
+            (Action::B, 8.25, 3.55, "B"),
+            (Action::A, 7.05, 4.85, "A"),
+            (Action::LeftStick, 3.9, 5.15, "LS press"),
+            (Action::RightStick, 5.1, 5.15, "RS press"),
+        ];
+        let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), height), Sense::hover());
+        let unit = (rect.width() / 9.0).min(rect.height() / 5.95);
+        let origin = rect.center() - vec2(4.5, 2.97) * unit;
+        let small = FontId::proportional((unit * 0.24).max(11.0));
+        ui.painter().text(origin + vec2(1.95, 3.55) * unit, Align2::CENTER_CENTER, "D-pad", small.clone(), DIM);
+        let mut clicked = None;
+        for (action, x, y, label) in PLACES {
+            let at = origin + vec2(x, y) * unit;
+            if self.spot(ui, s, cfg, action, at, unit * 0.9) {
+                clicked = Some(action);
+            }
+            let hue = if (Action::A as usize..=Action::Y as usize).contains(&(action as usize)) { HUES[action as usize] } else { DIM };
+            ui.painter().text(at + vec2(0.0, unit * 0.6), Align2::CENTER_CENTER, label, small.clone(), hue);
+        }
+        clicked
     }
 
     /// The controller. Returns the key that was clicked, if it may be changed.
@@ -380,18 +458,9 @@ impl App {
         self.draw_graph(ui, graph);
 
         let live = s.phase == Phase::Running;
-        let choosing = if let Phase::Binding { action, .. } = s.phase { Some(action) } else { None };
         let mut clicked = None;
         let mut key = |ui: &mut Ui, action: Action, centre: Pos2, size: f32| {
-            let binding = cfg.bindings.iter().find(|b| b.action == action);
-            let socket = Rect::from_center_size(centre, vec2(size, size));
-            let r = ui.interact(socket, ui.scope_id().with(action as usize), Sense::click());
-            let can_change = s.phase == Phase::Idle;
-            let label = format!("{}: {}", action.name(), binding.map_or("no key", |b| &b.name));
-            r.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, can_change, &label));
-            let lit = choosing == Some(action) || (can_change && (r.hovered() || r.has_focus()));
-            draw_key(ui, socket, binding, HUES[action as usize], s.depth[action as usize], lit);
-            if can_change && r.on_hover_text(format!("Click to change {}", action.name())).clicked() {
+            if self.spot(ui, s, cfg, action, centre, size) {
                 clicked = Some(action);
             }
         };
@@ -476,7 +545,7 @@ impl App {
             p.line_segment([pos2(rect.left(), y), pos2(rect.right(), y)], Stroke::new(1.0, RAISED.gamma_multiply(0.7)));
         }
         let now = self.history.back().map_or(0.0, |h| h.0);
-        for k in 0..ACTIONS {
+        for k in 0..=Action::RightTrigger as usize {
             if self.history.iter().all(|h| h.1[k] == 0.0) {
                 continue;
             }
@@ -609,7 +678,8 @@ impl App {
             row("Full tilt at", "Key travel that already counts as fully pressed", &mut c.saturation, 0.55..=1.0, true);
             row("Curve", "Higher makes light presses do less", &mut c.curve, 0.5..=3.0, false);
             row("Minimum tilt", "Raise this if a game ignores small movements", &mut c.anti_deadzone, 0.0..=0.5, true);
-            done |= ui.checkbox(&mut new.block_keys, "Hide these keys from other programs while running").changed();
+            done |= ui.checkbox(&mut new.block_keys, "Hide these keys from other programs while running")
+                .on_hover_text("Mouse buttons are only hidden while a game hides the pointer, so you can always click in menus.").changed();
             if new != *cfg {
                 let (stick, block) = (new.stick, new.block_keys);
                 self.engine.edit(|c| (c.stick, c.block_keys) = (stick, block));
@@ -694,7 +764,7 @@ fn glow(p: &egui::Painter, c: Pos2, radius: f32, color: Color32, strength: f32) 
 }
 
 /// A keycap that sinks into its socket as it is pressed, or an empty socket.
-fn draw_key(ui: &Ui, socket: Rect, binding: Option<&Binding>, hue: Color32, depth: f32, lit: bool) {
+fn draw_key(ui: &Ui, socket: Rect, binding: Option<&Binding>, hue: Color32, depth: f32, lit: bool, percent: bool) {
     let p = ui.painter();
     let size = socket.width();
     let round = |f: f32| CornerRadius::same((size * f) as u8);
@@ -726,7 +796,7 @@ fn draw_key(ui: &Ui, socket: Rect, binding: Option<&Binding>, hue: Color32, dept
     let text_size = (size * 1.25 / longest as f32).min(size * if two_lines { 0.2 } else { 0.34 }).max(8.0);
     let color = if dark { BACK } else { TEXT };
     let name = p.layout(binding.name.replace(' ', "\n"), bold(text_size), color, f32::INFINITY);
-    let show_depth = size > 40.0 && !two_lines;
+    let show_depth = percent && size > 40.0 && !two_lines;
     let lift = if show_depth { size * 0.09 } else { 0.0 };
     p.galley(face.center() - name.size() / 2.0 - vec2(0.0, lift), name, color);
     if show_depth {
@@ -753,7 +823,7 @@ fn draw_curve(ui: &mut Ui, c: &Response, depth: [f32; ACTIONS]) {
         p.line_segment([pos2(x, plot.top()), pos2(x, plot.bottom())], Stroke::new(1.0, RAISED));
     }
     p.add(Shape::line((0..=120).map(|i| at(i as f32 / 120.0)).collect(), Stroke::new(2.0, TEXT)));
-    for (k, d) in depth.into_iter().enumerate().filter(|(_, d)| *d > 0.0) {
+    for (k, d) in depth.into_iter().enumerate().take(Action::A as usize).filter(|(_, d)| *d > 0.0) {
         glow(p, at(d), 14.0, HUES[k], 0.6);
         p.circle_filled(at(d), 5.0, HUES[k]);
     }

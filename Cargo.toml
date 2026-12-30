@@ -1,6 +1,6 @@
 [package]
 name = "azoth-pad"
-version = "0.5.1"
+version = "0.6.0"
 edition = "2021"
 rust-version = "1.95"
 description = "Use analog WASD on a ROG Azoth 96 HE as an Xbox controller stick"
