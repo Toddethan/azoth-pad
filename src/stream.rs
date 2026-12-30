@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 
 const RENEW: Duration = Duration::from_secs(10);
 /// Reports come every 10 ms. Give up on a key after this long without one.
-const PATIENCE: Duration = Duration::from_millis(30);
+const PATIENCE: Duration = Duration::from_millis(45);
 /// Unanswered requests in a row after which a key counts as released.
 const MAX_MISSES: u8 = 3;
 

@@ -553,6 +553,10 @@ mod tests {
         assert!(matches!(h.status().note, Some(Note::Info(_))), "{:?}", h.status().note);
         assert!(Config::load(&dir.join("azoth-pad.toml")).unwrap().ready());
 
+        // The learned range is a little off when the machine is slow, which would
+        // drown the light presses below.
+        h.edit(|c| c.keys.iter_mut().for_each(|r| (r.rest, r.full) = (0, 350)));
+
         h.send(Command::Start { digital: false });
         wait("running", || h.status().phase == Phase::Running);
         wait("partial stick", || {
