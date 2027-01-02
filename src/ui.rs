@@ -29,6 +29,7 @@ struct Theme {
     text: Color32,
     dim: Color32,
     accent: Color32,
+    lights: Color32,
     warn: Color32,
     /// One per action, the same on the key and in the graph.
     hues: [Color32; ACTIONS],
@@ -66,6 +67,7 @@ impl Theme {
             text,
             dim: lerp(panel, text, 0.64),
             accent: color(c.accent),
+            lights: color(c.lights),
             warn: if is_light(panel) { Color32::from_rgb(190, 45, 30) } else { Color32::from_rgb(255, 125, 105) },
             hues: Action::ALL.map(|a| color(c.of(a))),
         }
@@ -304,8 +306,8 @@ fn light(ui: &mut Ui, label: &str, good: bool, yes: &str, no: &str) {
     ui.label(RichText::new(format!("{label} {}", if good { yes } else { no })).size(13.0).color(t().dim));
     let (rect, _) = ui.allocate_exact_size(vec2(10.0, 16.0), Sense::hover());
     if good {
-        glow(ui.painter(), rect.center(), 8.0, t().accent, 0.5);
-        ui.painter().circle_filled(rect.center(), 3.5, t().accent);
+        glow(ui.painter(), rect.center(), 8.0, t().lights, 0.5);
+        ui.painter().circle_filled(rect.center(), 3.5, t().lights);
     } else {
         ui.painter().circle_stroke(rect.center(), 3.5, Stroke::new(1.5, t().warn));
     }
@@ -813,7 +815,7 @@ impl App {
                 ui.color_edit_button_srgb(&mut c.0).on_hover_text(label);
             };
             egui::Grid::new("colors").num_columns(2).spacing([14.0, 8.0]).show(ui, |ui| {
-                for (name, c) in [("Accent", &mut new.accent), ("Background", &mut new.background), ("Panels", &mut new.panels), ("Text", &mut new.text)] {
+                for (name, c) in [("Accent", &mut new.accent), ("Background", &mut new.background), ("Panels", &mut new.panels), ("Text", &mut new.text), ("Status lights", &mut new.lights)] {
                     ui.label(RichText::new(name).color(t().dim));
                     swatch(ui, name, c);
                     ui.end_row();

@@ -35,6 +35,8 @@ pub struct Colors {
     pub background: Rgb,
     pub panels: Rgb,
     pub text: Rgb,
+    /// The keyboard and driver lights when all is well.
+    pub lights: Rgb,
     /// Up, left, down, right.
     pub left_stick: [Rgb; 4],
     pub right_stick: [Rgb; 4],
@@ -55,6 +57,7 @@ const LIME: Colors = Colors {
     background: rgb(0x0B0C0F),
     panels: rgb(0x14161B),
     text: rgb(0xEEF0EA),
+    lights: rgb(0x3DDC6A),
     left_stick: [rgb(0xC6FF3D), rgb(0x46D0FF), rgb(0xFFAB40), rgb(0xFF5E9C)],
     right_stick: [rgb(0xFFE25C), rgb(0x48E8BE), rgb(0xFF7A5C), rgb(0xC48CFF)],
     triggers: [rgb(0x78A0FF), rgb(0xF0F0F5)],
@@ -77,12 +80,14 @@ pub const PRESETS: [(&str, Colors); 5] = [
     }),
     ("Mono", Colors {
         accent: rgb(0xF4F4F4), background: rgb(0x0C0C0C), panels: rgb(0x181818), text: rgb(0xEDEDED),
+        lights: rgb(0x3DDC6A),
         left_stick: [rgb(0xFFFFFF), rgb(0xD0D0D0), rgb(0xA6A6A6), rgb(0xE6E6E6)],
         right_stick: [rgb(0xFFFFFF), rgb(0xD0D0D0), rgb(0xA6A6A6), rgb(0xE6E6E6)],
         triggers: [rgb(0xBDBDBD), rgb(0xF4F4F4)], face: [rgb(0xF4F4F4); 4], buttons: rgb(0xF4F4F4),
     }),
     ("Light", Colors {
         accent: rgb(0x0B7A53), background: rgb(0xE9ECF0), panels: rgb(0xFFFFFF), text: rgb(0x171A1F),
+        lights: rgb(0x1E9E4A),
         left_stick: [rgb(0x0B7A53), rgb(0x1475C4), rgb(0xC76A00), rgb(0xC2327A)],
         right_stick: [rgb(0x9A7A00), rgb(0x0A8F7A), rgb(0xCC4A2C), rgb(0x7A48C8)],
         triggers: [rgb(0x3D63D1), rgb(0x4A5160)], face: [rgb(0x2C8F2C), rgb(0xCC3A3A), rgb(0x2C6FD1), rgb(0xA87F00)],
