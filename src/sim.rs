@@ -157,7 +157,8 @@ impl Platform for Sim {
         LIST.iter().position(|k| k.1 == scan).is_some_and(|k| s.depth[k] > 0.3)
     }
     fn paused(&self) -> bool {
-        false
+        // Stands in for Ctrl+F9.
+        std::path::Path::new("/tmp/azoth-pad-sim/paused").exists()
     }
     fn catch_key(&self) -> Result<()> {
         self.0.lock().unwrap().escape = false;

@@ -313,6 +313,32 @@ fn light(ui: &mut Ui, label: &str, good: bool, yes: &str, no: &str) {
     }
 }
 
+/// Across the top of the window: whether the keys are a controller right now.
+fn state_banner(ui: &mut Ui, s: &Status) {
+    let amber = Color32::from_rgb(255, 176, 32);
+    let (fill, ink, word, more) = match (s.phase == Phase::Running, s.paused) {
+        (true, false) => (t().lights, ink_on(t().lights), "ACTIVE", "Ctrl+F9 pauses"),
+        (true, true) => (amber, ink_on(amber), "PAUSED", "Keys type normally. Ctrl+F9 resumes"),
+        _ => (t().raised, t().dim, "OFF", "Press Start to use your keys as a controller"),
+    };
+    let (rect, r) = ui.allocate_exact_size(vec2(ui.available_width(), 46.0), Sense::hover());
+    r.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, format!("{word}. {more}")));
+    let p = ui.painter();
+    p.rect_filled(rect, 6, fill);
+    let c = pos2(rect.left() + 27.0, rect.center().y);
+    if word == "PAUSED" {
+        for x in [-5.0, 5.0] {
+            p.rect_filled(Rect::from_center_size(c + vec2(x, 0.0), vec2(6.0, 20.0)), 1, ink);
+        }
+    } else if word == "ACTIVE" {
+        p.add(Shape::convex_polygon(vec![c + vec2(-7.0, -10.0), c + vec2(10.0, 0.0), c + vec2(-7.0, 10.0)], ink, Stroke::NONE));
+    } else {
+        p.circle_stroke(c, 8.0, Stroke::new(2.5, ink));
+    }
+    p.text(pos2(rect.left() + 50.0, c.y), Align2::LEFT_CENTER, word, bold(25.0), ink);
+    p.text(pos2(rect.right() - 16.0, c.y), Align2::RIGHT_CENTER, more, FontId::proportional(14.0), ink);
+}
+
 /// Choices side by side, the chosen one lit.
 fn switch<T: PartialEq + Copy>(ui: &mut Ui, value: &mut T, options: &[(T, &str)]) -> bool {
     let mut changed = false;
@@ -358,6 +384,7 @@ impl App {
                 light(ui, "Keyboard", s.keyboard.is_some(), way, "not found");
             });
         });
+        state_banner(ui, s);
         if !s.driver {
             card(ui, |ui| {
                 ui.label("The virtual controller needs the free ViGEmBus driver.");
@@ -428,8 +455,7 @@ impl App {
             }
             hint(ui, match (running, self.digital) {
                 (false, _) if s.phase == Phase::Watching => "Press your bound keys to test them. No controller is connected yet.",
-                (true, _) if s.paused => "Paused. Ctrl+F9 resumes.",
-                (true, _) => "Ctrl+F9 pauses, even inside a game. Press Stop to change keys.",
+                (true, _) => "Ctrl+F9 works inside a game too. Press Stop to change keys.",
                 (_, true) => "Each key is fully on or off. Click a spot above to change it.",
                 _ => "Sticks and triggers follow how far you press. Click a spot to change it.",
             });
