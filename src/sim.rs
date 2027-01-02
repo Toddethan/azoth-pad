@@ -3,7 +3,7 @@
 
 use crate::binding::MOUSE;
 use crate::config::Config;
-use crate::engine::{Handle, Link, Pad, PadInfo, Phase, Platform};
+use crate::engine::{Connection, Handle, Link, Pad, PadInfo, Phase, Platform};
 use crate::report::Frame;
 use crate::stick::Output;
 use anyhow::{ensure, Result};
@@ -24,6 +24,7 @@ struct State {
     pad: Output,
     real: Option<Output>,
     unplugged: bool,
+    wireless: bool,
     escape: bool,
     mouse: Vec<u16>,
 }
@@ -51,6 +52,12 @@ impl Sim {
     pub fn click(&self, buttons: &[u16]) {
         self.0.lock().unwrap().mouse = buttons.to_vec();
     }
+    pub fn wireless(&self, yes: bool) {
+        self.0.lock().unwrap().wireless = yes;
+    }
+    fn connection(&self) -> Connection {
+        if self.0.lock().unwrap().wireless { Connection::Receiver } else { Connection::Cable }
+    }
     pub fn escape(&self) {
         self.0.lock().unwrap().escape = true;
     }
@@ -69,6 +76,10 @@ struct Stream {
 struct SimLink(Sim, Mutex<Stream>);
 
 impl Link for SimLink {
+    fn connection(&self) -> Connection {
+        self.0.connection()
+    }
+
     fn send(&self, commands: &[Vec<u8>]) -> Result<()> {
         for c in commands.iter().filter(|c| c[1..3] == [0x51, 0x61]) {
             let mut s = self.1.lock().unwrap();
@@ -120,14 +131,15 @@ impl Pad for Sim {
 }
 
 impl Platform for Sim {
-    fn keyboard_present(&self, _: &Config) -> bool {
-        !self.0.lock().unwrap().unplugged
+    fn keyboard(&self, _: &Config) -> Option<Connection> {
+        let there = !self.0.lock().unwrap().unplugged;
+        there.then(|| self.connection())
     }
     fn driver_present(&self) -> bool {
         true
     }
     fn open_keyboard(&self, cfg: &Config) -> Result<Box<dyn Link>> {
-        ensure!(self.keyboard_present(cfg), "Keyboard not found. Connect it by USB cable.");
+        ensure!(self.keyboard(cfg).is_some(), "Keyboard not found.");
         Ok(Box::new(SimLink(self.clone(), Mutex::default())))
     }
     fn open_pad(&self) -> Result<Box<dyn Pad>> {
@@ -173,7 +185,7 @@ pub fn autopilot(sim: Sim, engine: Handle) {
             let t = start.elapsed().as_secs_f32();
             match engine.status().phase {
                 Phase::Binding { left, .. } if left < 4.0 => sim.hold(&[(4, 0.9)]),
-                Phase::Running => {
+                Phase::Running | Phase::Watching => {
                     let (x, y) = (t.cos() * 0.8, t.sin() * 0.8);
                     sim.hold(&[(0, y.max(0.0)), (1, (-x).max(0.0)), (2, (-y).max(0.0)), (3, x.max(0.0)),
                         (4, (t * 1.7).sin().max(0.0))]);

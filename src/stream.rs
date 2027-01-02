@@ -8,8 +8,6 @@ use crate::report::request;
 use std::time::{Duration, Instant};
 
 const RENEW: Duration = Duration::from_secs(10);
-/// Reports come every 10 ms. Give up on a key after this long without one.
-const PATIENCE: Duration = Duration::from_millis(45);
 /// Unanswered requests in a row after which a key counts as released.
 const MAX_MISSES: u8 = 3;
 
@@ -31,12 +29,14 @@ pub struct Stream {
     /// The key "last pressed" is reporting, which may be too lightly touched
     /// for Windows to know about.
     light: Option<(usize, Instant)>,
+    /// How long to wait for a key's report before asking about the next one.
+    patience: Duration,
 }
 
 impl Stream {
-    pub fn new(ids: Vec<u16>, now: Instant) -> Self {
+    pub fn new(ids: Vec<u16>, now: Instant, patience: Duration) -> Self {
         let n = ids.len();
-        Self { ids, active: vec![false; n], misses: vec![0; n], target: None, asked: now, answered: false, light: None }
+        Self { ids, active: vec![false; n], misses: vec![0; n], target: None, asked: now, answered: false, light: None, patience }
     }
 
     /// Keys known to be touched, even if Windows was told they are up. Rapid
@@ -64,7 +64,7 @@ impl Stream {
     pub fn next(&mut self, down: &[bool], now: Instant) -> Option<Vec<u8>> {
         let waited = now.duration_since(self.asked);
         if let Some(Target::Key(k)) = self.target {
-            if !self.answered && waited < PATIENCE {
+            if !self.answered && waited < self.patience {
                 return None;
             }
             if !self.answered {
@@ -74,7 +74,7 @@ impl Stream {
                 }
             }
         }
-        let light = self.light.filter(|l| now.duration_since(l.1) < PATIENCE).map(|l| l.0);
+        let light = self.light.filter(|l| now.duration_since(l.1) < self.patience).map(|l| l.0);
         let touched: Vec<bool> = (0..down.len()).map(|i| down[i] || light == Some(i)).collect();
         for (i, touched) in touched.iter().enumerate() {
             if *touched && !self.active[i] {

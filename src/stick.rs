@@ -43,7 +43,7 @@ impl Response {
             && self.curve.is_finite()
             && (0.0..1.0).contains(&self.anti_deadzone);
         ok.then_some(()).ok_or_else(|| {
-            "[stick] needs 0 <= deadzone < saturation <= 1, curve > 0 and 0 <= anti_deadzone < 1".into()
+            "each [response] needs 0 <= deadzone < saturation <= 1, curve > 0 and 0 <= anti_deadzone < 1".into()
         })
     }
 
@@ -73,14 +73,44 @@ impl Response {
         let out = self.shape(len);
         (x / len * out, y / len * out)
     }
+}
+
+/// The parts of the controller that can respond differently.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Responses {
+    pub left_stick: Response,
+    pub right_stick: Response,
+    pub left_trigger: Response,
+    pub right_trigger: Response,
+}
+
+impl Responses {
+    pub fn all(r: &Response) -> Self {
+        let r = || r.clone();
+        Self { left_stick: r(), right_stick: r(), left_trigger: r(), right_trigger: r() }
+    }
+
+    pub fn each(&self) -> [&Response; 4] {
+        [&self.left_stick, &self.right_stick, &self.left_trigger, &self.right_trigger]
+    }
+
+    pub fn each_mut(&mut self) -> [&mut Response; 4] {
+        [&mut self.left_stick, &mut self.right_stick, &mut self.left_trigger, &mut self.right_trigger]
+    }
+
+    /// Which of `each` an action belongs to. Buttons have no response.
+    pub fn part(action: Action) -> Option<usize> {
+        [0, 0, 0, 0, 1, 1, 1, 1, 2, 3].get(action as usize).copied()
+    }
 
     /// `depth` is indexed by `Action`.
     pub fn output(&self, depth: &[f32; ACTIONS]) -> Output {
         let at = |a: Action| depth[a as usize];
         Output {
-            left: self.stick([Action::LeftUp, Action::LeftLeft, Action::LeftDown, Action::LeftRight].map(at)),
-            right: self.stick([Action::RightUp, Action::RightLeft, Action::RightDown, Action::RightRight].map(at)),
-            triggers: (self.single(at(Action::LeftTrigger)), self.single(at(Action::RightTrigger))),
+            left: self.left_stick.stick([Action::LeftUp, Action::LeftLeft, Action::LeftDown, Action::LeftRight].map(at)),
+            right: self.right_stick.stick([Action::RightUp, Action::RightLeft, Action::RightDown, Action::RightRight].map(at)),
+            triggers: (self.left_trigger.single(at(Action::LeftTrigger)), self.right_trigger.single(at(Action::RightTrigger))),
             buttons: Action::ALL.iter().filter(|a| at(**a) > 0.5).filter_map(|a| a.button()).fold(0, |all, b| all | b),
         }
     }
@@ -136,7 +166,7 @@ mod tests {
     #[test]
     fn sticks_and_triggers() {
         use Action::*;
-        let c = Response::default();
+        let c = Responses::default();
         assert_eq!(c.output(&[0.0; ACTIONS]), Output::default());
         near(c.output(&keys(&[(LeftUp, 0.04)])).left, (0.0, 0.0));
         near(c.output(&keys(&[(LeftUp, 1.0)])).left, (0.0, 1.0));
@@ -147,9 +177,14 @@ mod tests {
         near(o.triggers, (0.0, 0.5));
         assert_eq!((o.left, o.buttons), ((0.0, 0.0), 0));
         assert_eq!(c.output(&keys(&[(A, 1.0), (PadUp, 1.0)])).buttons, 0x1001);
-        let c = Response { curve: 2.0, anti_deadzone: 0.2, ..c };
-        near(c.output(&keys(&[(LeftUp, 0.5)])).left, (0.0, 0.4));
-        near((c.single(0.5), c.single(0.0)), (0.4, 0.0));
+        // Changing one part leaves the others alone.
+        let soft = Response { curve: 2.0, anti_deadzone: 0.2, ..Response::default() };
+        near((soft.single(0.5), soft.single(0.0)), (0.4, 0.0));
+        let c = Responses { left_stick: soft, ..c };
+        let o = c.output(&keys(&[(LeftUp, 0.5), (RightUp, 0.5), (LeftTrigger, 0.5)]));
+        near(o.left, (0.0, 0.4));
+        near(o.right, (0.0, 0.5));
+        near(o.triggers, (0.5, 0.0));
     }
 
     #[test]

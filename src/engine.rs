@@ -8,6 +8,7 @@ use crate::stick::Output;
 use crate::stream::Stream;
 use crate::tracker::Tracker;
 use anyhow::{bail, Result};
+use std::cell::Cell;
 use std::collections::VecDeque;
 use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
@@ -16,8 +17,15 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::{self, sleep};
 use std::time::{Duration, Instant};
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Connection {
+    Cable,
+    Receiver,
+}
+
 /// An open keyboard.
 pub trait Link {
+    fn connection(&self) -> Connection;
     fn send(&self, commands: &[Vec<u8>]) -> Result<()>;
     fn recv(&self, wait: Duration) -> Result<Frame, RecvTimeoutError>;
 }
@@ -40,7 +48,8 @@ pub trait Pad {
 
 /// What the engine needs from the operating system. Keys are scan codes.
 pub trait Platform: Send + 'static {
-    fn keyboard_present(&self, cfg: &Config) -> bool;
+    /// What the keyboard is connected through, as far as the settings allow.
+    fn keyboard(&self, cfg: &Config) -> Option<Connection>;
     fn driver_present(&self) -> bool;
     fn open_keyboard(&self, cfg: &Config) -> Result<Box<dyn Link>>;
     fn open_pad(&self) -> Result<Box<dyn Pad>>;
@@ -58,6 +67,8 @@ pub trait Platform: Send + 'static {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Command {
     Start { digital: bool },
+    /// Show key depth without a controller.
+    Watch,
     /// Wait for a key press and give that key this job.
     Bind(Action),
     Capture,
@@ -69,6 +80,7 @@ pub enum Phase {
     #[default]
     Idle,
     Running,
+    Watching,
     Binding { action: Action, left: f32 },
     Capturing { left: f32 },
 }
@@ -82,7 +94,7 @@ pub enum Note {
 #[derive(Clone, Debug, Default)]
 pub struct Status {
     pub phase: Phase,
-    pub keyboard: bool,
+    pub keyboard: Option<Connection>,
     pub driver: bool,
     pub paused: bool,
     /// Running in analog mode, but the keyboard isn't sending depth.
@@ -137,7 +149,7 @@ impl Handle {
             path,
         });
         let (tx, rx) = channel();
-        let engine = Engine { platform, shared: shared.clone(), rx, timing };
+        let engine = Engine { platform, shared: shared.clone(), rx, timing, next: Cell::new(None) };
         thread::spawn(move || engine.run());
         Self { shared, tx }
     }
@@ -189,6 +201,15 @@ struct Engine<P> {
     shared: Arc<Shared>,
     rx: Receiver<Command>,
     timing: Timing,
+    /// The command that interrupted the last job.
+    next: Cell<Option<Command>>,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Mode {
+    Analog,
+    Digital,
+    Watch,
 }
 
 /// Why a job ended early.
@@ -203,18 +224,23 @@ impl<P: Platform> Engine<P> {
     fn run(self) {
         loop {
             let cfg = self.config();
-            let (keyboard, driver) = (self.platform.keyboard_present(&cfg), self.platform.driver_present());
-            self.update(|s| (s.keyboard, s.driver) = (keyboard, driver));
-            let command = match self.rx.recv_timeout(Duration::from_secs(2)) {
-                Ok(c) => c,
-                Err(RecvTimeoutError::Timeout) => continue,
-                Err(RecvTimeoutError::Disconnected) => return,
+            let command = if let Some(c) = self.next.take() {
+                c
+            } else {
+                let (keyboard, driver) = (self.platform.keyboard(&cfg), self.platform.driver_present());
+                self.update(|s| (s.keyboard, s.driver) = (keyboard, driver));
+                match self.rx.recv_timeout(Duration::from_secs(2)) {
+                    Ok(c) => c,
+                    Err(RecvTimeoutError::Timeout) => continue,
+                    Err(RecvTimeoutError::Disconnected) => return,
+                }
             };
-            if command != Command::Stop {
+            if !matches!(command, Command::Stop | Command::Watch) {
                 self.update(|s| s.note = None);
             }
             let result = match command {
-                Command::Start { digital } => self.drive(digital),
+                Command::Start { digital } => self.drive(if digital { Mode::Digital } else { Mode::Analog }),
+                Command::Watch => self.drive(Mode::Watch),
                 Command::Bind(action) => self.bind(action),
                 Command::Capture => self.capture(),
                 Command::Stop => continue,
@@ -247,10 +273,13 @@ impl<P: Platform> Engine<P> {
         self.shared.path.parent().unwrap_or(Path::new("."))
     }
 
-    /// Anything the user sends during a job ends it.
+    /// Anything the user sends during a job ends it, and is done next.
     fn interrupted(&self) -> Option<End> {
         match self.rx.try_recv() {
-            Ok(_) => Some(End::Stopped),
+            Ok(c) => {
+                self.next.set(Some(c));
+                Some(End::Stopped)
+            }
             Err(TryRecvError::Disconnected) => Some(End::Quit),
             Err(TryRecvError::Empty) => None,
         }
@@ -263,26 +292,31 @@ impl<P: Platform> Engine<P> {
         Ok(link)
     }
 
-    fn drive(&self, digital: bool) -> Job<String> {
+    fn drive(&self, mode: Mode) -> Job<String> {
         let mut recent = Recent::new();
-        let result = self.drive_recording(digital, &mut recent);
-        if !recent.lines.is_empty() {
+        let result = self.drive_recording(mode, &mut recent);
+        if mode != Mode::Watch && !recent.lines.is_empty() {
             let _ = recent.write(&self.dir().join("capture-run.txt"));
         }
         result
     }
 
-    fn drive_recording(&self, digital: bool, recent: &mut Recent) -> Job<String> {
+    fn drive_recording(&self, mode: Mode, recent: &mut Recent) -> Job<String> {
+        let (digital, watch) = (mode == Mode::Digital, mode == Mode::Watch);
         let (mut version, mut cfg) = lock(&self.shared.config).clone();
-        if cfg.bindings.is_empty() && !cfg.combine {
+        if cfg.bindings.is_empty() && !cfg.combine && !watch {
             bail!("No keys are bound yet. Click a key in the picture to choose one.");
         }
         let poll = cfg.commands()?.1;
         let mut link = if digital { None } else { Some(self.connect(&cfg)?) };
-        let mut pad = self.platform.open_pad()?;
+        let mut pad = if watch { None } else { Some(self.platform.open_pad()?) };
         let scans = |c: &Config| c.bindings.iter().map(|b| b.scan).collect::<Vec<_>>();
-        self.platform.take_keys(&scans(&cfg), cfg.block_keys)?;
-        self.update(|s| (s.phase, s.driver) = (Phase::Running, true));
+        if watch {
+            self.update(|s| s.phase = Phase::Watching);
+        } else {
+            self.platform.take_keys(&scans(&cfg), cfg.block_keys)?;
+            self.update(|s| (s.phase, s.driver) = (Phase::Running, true));
+        }
 
         // Which bindings use key depth. The rest are simply on or off.
         let uses_depth = |c: &Config| -> Vec<usize> {
@@ -294,7 +328,7 @@ impl<P: Platform> Engine<P> {
         // One entry per binding.
         let mut depth = vec![0f32; cfg.bindings.len()];
         let mut tracker = Tracker::new(deep.len());
-        let mut stream = Stream::new(ids(&cfg, &deep), last);
+        let mut stream = Stream::new(ids(&cfg, &deep), last, patience(&link));
         let mut glide = [0.0; ACTIONS];
         let mut next_poll = last;
         let mut next_retry = last;
@@ -311,10 +345,16 @@ impl<P: Platform> Engine<P> {
                     depth = vec![0.0; new.bindings.len()];
                     deep = uses_depth(&new);
                     tracker = Tracker::new(deep.len());
-                    stream = Stream::new(ids(&new, &deep), Instant::now());
+                    stream = Stream::new(ids(&new, &deep), Instant::now(), patience(&link));
+                }
+                if new.connect != cfg.connect && !digital {
+                    link = None;
+                    next_retry = Instant::now();
                 }
                 (version, cfg) = (v, new);
-                self.platform.take_keys(&scans(&cfg), cfg.block_keys)?;
+                if !watch {
+                    self.platform.take_keys(&scans(&cfg), cfg.block_keys)?;
+                }
             }
             // `sleep` keeps its 1 ms precision when a game covers this window;
             // waiting on the channel may not.
@@ -351,10 +391,11 @@ impl<P: Platform> Engine<P> {
             if lost {
                 link = None;
                 tracker = Tracker::new(deep.len());
-                stream = Stream::new(ids(&cfg, &deep), now);
+                stream = Stream::new(ids(&cfg, &deep), now, patience(&link));
                 next_retry = now + Duration::from_secs(1);
             } else if link.is_none() && !digital && now >= next_retry {
                 link = self.connect(&cfg).ok();
+                stream = Stream::new(ids(&cfg, &deep), now, patience(&link));
                 next_retry = now + Duration::from_secs(1);
             }
             let down: Vec<bool> = cfg.bindings.iter().map(|b| self.platform.down(b.scan)).collect();
@@ -392,18 +433,23 @@ impl<P: Platform> Engine<P> {
                 by_action[b.action as usize] = *d;
             }
             // A real controller keeps working while the keys are paused.
-            let keys = if paused { Output::default() } else { cfg.stick.output(&by_action) };
-            let info = pad.set(keys, cfg.combine)?;
+            let output = if paused { Output::default() } else { cfg.response.output(&by_action) };
+            let info = match &mut pad {
+                Some(pad) => pad.set(output, cfg.combine)?,
+                None => PadInfo { output, ..PadInfo::default() },
+            };
             self.update(|s| {
                 (s.depth, s.pad, s.paused) = (by_action, info, paused);
-                s.keyboard = digital || link.is_some();
+                if !digital {
+                    s.keyboard = link.as_ref().map(|l| l.connection());
+                }
                 s.silent = !digital && link.is_some() && tracker.silent(now);
             });
         }
     }
 
     fn bind(&self, action: Action) -> Job<String> {
-        const NO_DEPTH: &str = "The keyboard sent no depth for that key. Close Gear Link, use the USB cable, and try again.";
+        const NO_DEPTH: &str = "The keyboard sent no depth for that key. Close Gear Link, check the connection, and try again.";
         // Buttons are only on or off, so any keyboard will do.
         let wants_depth = action.button().is_none();
         let link = if wants_depth { Some(self.connect(&self.config())?) } else { None };
@@ -490,6 +536,12 @@ impl<P: Platform> Engine<P> {
         std::fs::write(self.dir().join("capture-raw.txt"), lines.join("\n"))?;
         Ok(Ok(format!("Saved {} reports to capture-raw.txt.", lines.len())))
     }
+}
+
+/// How long to wait for an answer. The wireless receiver may take longer.
+fn patience(link: &Option<Box<dyn Link>>) -> Duration {
+    let wireless = link.as_ref().is_some_and(|l| l.connection() == Connection::Receiver);
+    Duration::from_millis(if wireless { 90 } else { 45 })
 }
 
 /// Add a binding and describe what changed.
@@ -595,9 +647,9 @@ mod tests {
         sim.hold(&[(W, 0.6), (A, 0.8), (D, 0.7)]);
         wait("three keys", || near(&[(LeftUp, 0.6), (LeftLeft, 0.8), (LeftRight, 0.7)]));
         sim.unplug(true);
-        wait("centred after unplugging", || !h.status().keyboard && sim.pad() == Output::default());
+        wait("centred after unplugging", || h.status().keyboard.is_none() && sim.pad() == Output::default());
         sim.unplug(false);
-        wait("reconnected", || h.status().keyboard && sim.pad() != Output::default());
+        wait("reconnected", || h.status().keyboard.is_some() && sim.pad() != Output::default());
         sim.hold(&[]);
         wait("all released", || sim.pad() == Output::default());
         h.send(Command::Stop);
@@ -648,6 +700,30 @@ mod tests {
         let log = std::fs::read_to_string(dir.join("capture-run.txt")).unwrap();
         assert!(log.contains("KEY 12") && !log.contains("KEY 21 "));
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn watching_hands_over_to_the_next_job() {
+        let (sim, h, dir) = start("watch");
+        sim.wireless(true);
+        h.send(Command::Watch);
+        sim.hold(&[(W, 0.6), (D, 0.4)]);
+        wait("depth without a controller", || {
+            let s = h.status();
+            s.phase == Phase::Watching
+                && s.keyboard == Some(Connection::Receiver)
+                && (s.depth[W] - 0.6).abs() < 0.03
+                && (s.depth[D] - 0.4).abs() < 0.03
+        });
+        assert_eq!(sim.pad(), Output::default());
+        // No Stop in between.
+        h.send(Command::Start { digital: false });
+        wait("running", || h.status().phase == Phase::Running && sim.pad().left.1 > 0.3);
+        h.send(Command::Watch);
+        wait("watching again", || h.status().phase == Phase::Watching);
+        h.send(Command::Stop);
+        wait("stopped", || h.status().phase == Phase::Idle);
+        std::fs::remove_dir_all(dir).unwrap_or_default();
     }
 
     #[test]

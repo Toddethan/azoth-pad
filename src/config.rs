@@ -1,5 +1,6 @@
 use crate::binding::{wasd, Binding};
-use crate::stick::Response;
+use crate::colors::Colors;
+use crate::stick::{Response, Responses};
 use anyhow::{bail, ensure, Context, Result};
 use serde::{Deserialize, Serialize};
 use std::path::Path;
@@ -12,10 +13,22 @@ pub type Command = Vec<u8>;
 /// arbitrary memory (C0, FB), unlock other commands (FA) or switch modes (FD).
 const REFUSED: [u8; 6] = [0x7B, 0xB0, 0xC0, 0xFA, 0xFB, 0xFD];
 
+/// Which connection to the keyboard to use.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub enum Connect {
+    /// The cable if it is plugged in, otherwise the receiver.
+    #[default]
+    Auto,
+    Cable,
+    Receiver,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Config {
-    /// USB product IDs to look for (vendor is always ASUS, 0B05).
+    pub connect: Connect,
+    /// Extra USB product IDs to treat as the keyboard on its cable (vendor is
+    /// always ASUS, 0B05).
     pub pids: Vec<u16>,
     /// Hide bound keys from other programs while the controller is on.
     pub block_keys: bool,
@@ -28,21 +41,24 @@ pub struct Config {
     pub poll_ms: u64,
     /// Usage page of the collection that commands are written to.
     pub command_usage_page: u16,
-    pub stick: Response,
+    pub response: Responses,
+    pub colors: Colors,
     pub bindings: Vec<Binding>,
 }
 
 impl Default for Config {
     fn default() -> Self {
         Self {
-            pids: vec![0x1C10, 0x1AD0],
+            connect: Connect::Auto,
+            pids: vec![],
             block_keys: true,
             combine: false,
             init: vec![],
             poll: vec![],
             poll_ms: 4,
             command_usage_page: 0xFF00,
-            stick: Response::default(),
+            response: Responses::default(),
+            colors: Colors::default(),
             bindings: wasd(false),
         }
     }
@@ -56,7 +72,9 @@ impl Config {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Self::default(),
             Err(e) => return Err(e).with_context(|| format!("reading {}", path.display())),
         };
-        cfg.stick.validate().map_err(anyhow::Error::msg)?;
+        for r in cfg.response.each() {
+            r.validate().map_err(anyhow::Error::msg)?;
+        }
         ensure!(cfg.poll_ms > 0, "poll_ms must be at least 1");
         cfg.commands()?;
         Ok(cfg)
@@ -82,7 +100,16 @@ fn parse(text: &str) -> Result<Config> {
     // Version 0.4 and older: WASD only, on one stick, learned by watching.
     table.remove("keys");
     let side = table.get_mut("stick").and_then(|s| s.as_table_mut()).and_then(|s| s.remove("side"));
+    // Version 0.6 and older: one response for everything, and the receiver's
+    // product ID in the same list as the cable's.
+    let shared = table.remove("stick").map(|s| s.try_into::<Response>()).transpose()?;
+    if shared.is_some() {
+        table.remove("pids");
+    }
     let mut cfg: Config = table.clone().try_into()?;
+    if let Some(r) = shared {
+        cfg.response = Responses::all(&r);
+    }
     if !table.contains_key("bindings") && side.is_some_and(|s| s.as_str() == Some("right")) {
         cfg.bindings = wasd(true);
     }
@@ -116,9 +143,9 @@ mod tests {
 
     #[test]
     fn settings_from_older_versions_are_kept() {
-        let old = "block_keys = false\n[stick]\nside = \"right\"\ndeadzone = 0.0\n[[keys]]\nkey = \"W\"\n";
+        let old = "pids = [7184, 6864]\nblock_keys = false\n[stick]\nside = \"right\"\ndeadzone = 0.0\n[[keys]]\nkey = \"W\"\n";
         let cfg = parse(old).unwrap();
-        assert_eq!((cfg.block_keys, cfg.stick.deadzone), (false, 0.0));
+        assert!(!cfg.block_keys && cfg.response.each().iter().all(|r| r.deadzone == 0.0));
         assert_eq!(cfg.bindings, wasd(true));
         assert_eq!(parse("[stick]\nside = \"left\"\n").unwrap().bindings, wasd(false));
     }

@@ -3,7 +3,7 @@
 use crate::{hid, keys, log};
 use anyhow::{anyhow, Result};
 use azoth_pad::config::Config;
-use azoth_pad::engine::{Link, Pad, PadInfo, Platform};
+use azoth_pad::engine::{Connection, Link, Pad, PadInfo, Platform};
 use azoth_pad::stick::{from_axis, to_axis, to_trigger, Output};
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -92,9 +92,9 @@ impl Windows {
 }
 
 impl Platform for Windows {
-    fn keyboard_present(&self, cfg: &Config) -> bool {
-        let found = hid::present(&cfg.pids);
-        log::once(&KEYBOARD_LOGGED, &format!("keyboard check finished: found = {found}"));
+    fn keyboard(&self, cfg: &Config) -> Option<Connection> {
+        let found = hid::find(cfg);
+        log::once(&KEYBOARD_LOGGED, &format!("keyboard check finished: {found:?}"));
         found
     }
 
@@ -105,7 +105,7 @@ impl Platform for Windows {
     }
 
     fn open_keyboard(&self, cfg: &Config) -> Result<Box<dyn Link>> {
-        Ok(Box::new(hid::Keyboard::open(&cfg.pids, cfg.command_usage_page)?))
+        Ok(Box::new(hid::Keyboard::open(cfg)?))
     }
 
     fn open_pad(&self) -> Result<Box<dyn Pad>> {
